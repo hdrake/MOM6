@@ -7,11 +7,12 @@ use MOM_diag_mediator,    only : post_data, register_diag_field, diag_ctrl, time
 use MOM_error_handler,    only : MOM_error, FATAL
 use MOM_file_parser,      only : get_param, log_version, param_file_type
 use MOM_grid,             only : ocean_grid_type
+use MOM_interface_heights, only : thickness_to_dz
 use MOM_restart,          only : MOM_restart_CS, register_restart_field
 use MOM_tracer_registry,  only : tracer_registry_type
 use MOM_unit_scaling,     only : unit_scale_type
 use MOM_variables,        only : thermo_var_ptrs
-use MOM_verticalGrid,     only : verticalGrid_type
+use MOM_verticalGrid,     only : verticalGrid_type, get_thickness_units
 
 implicit none ; private
 
@@ -86,9 +87,9 @@ type, public :: ML_tracer_budget_CS ; private
   integer :: H_source = ML_H_FROM_EPBL !< The source of the mixed layer depth, ML_H_FROM_EPBL or ML_H_FROM_KPP
   type(tracer_registry_type), pointer :: Reg => NULL() !< The tracer registry
   integer, allocatable :: group(:) !< The thickness group of each tracer
-  real, allocatable :: H_ML(:,:)   !< The mixed layer thickness currently in use [H ~> m]
+  real, allocatable :: H_ML(:,:)   !< The mixed layer thickness currently in use [H ~> m or kg m-2]
   real, allocatable :: h_ref(:,:,:,:) !< The layer thicknesses at the end of the latest stage, for each
-                                   !! group of tracers [H ~> m]
+                                   !! group of tracers [H ~> m or kg m-2]
   real, allocatable :: CH_ref(:,:,:) !< The mixed-layer-averaged tracers at the end of the latest
                                    !! stage, in the tracers' internal units [CU ~> conc]
   real, allocatable :: CH_post(:,:,:) !< The mixed-layer-averaged tracers at the time of the
@@ -127,7 +128,8 @@ subroutine register_ML_budget_restarts(G, GV, param_file, CS, restart_CS)
   allocate(CS)
   allocate(CS%H_ML(SZI_(G),SZJ_(G)), source=0.0)
   if (restart_H) call register_restart_field(CS%H_ML, "ML_budget_H", .false., restart_CS, &
-      longname="Mixed layer depth used in the mixed layer tracer budgets", units="m", conversion=GV%H_to_m)
+      longname="Mixed layer thickness used in the mixed layer tracer budgets", &
+      units=get_thickness_units(GV), conversion=GV%H_to_MKS)
 
 end subroutine register_ML_budget_restarts
 
@@ -177,8 +179,6 @@ subroutine ML_tracer_budget_init(Time, G, GV, US, param_file, diag, CS)
 
   if (.not.use_temperature) call MOM_error(FATAL, "ML_tracer_budget_init: "//&
       "ML_BUDGET_DIAGS requires ENABLE_THERMODYNAMICS = True.")
-  if (.not.GV%Boussinesq) call MOM_error(FATAL, "ML_tracer_budget_init: "//&
-      "ML_BUDGET_DIAGS is only implemented for Boussinesq configurations.")
   select case (trim(H_source_str))
     case ("EPBL")
       if (.not.use_ePBL) call MOM_error(FATAL, "ML_tracer_budget_init: "//&
@@ -201,7 +201,8 @@ subroutine ML_tracer_budget_init(Time, G, GV, US, param_file, diag, CS)
   allocate(CS%h_ref(SZI_(G),SZJ_(G),SZK_(GV),2), source=0.0)
 
   CS%id_H = register_diag_field('ocean_model', 'ML_budget_H', diag%axesT1, Time, &
-      'Mixed layer depth used in the mixed layer tracer budgets', 'm', conversion=GV%H_to_m)
+      'Mixed layer thickness used in the mixed layer tracer budgets (a mass per unit area in '//&
+      'non-Boussinesq mode)', get_thickness_units(GV), conversion=GV%H_to_MKS)
 
 end subroutine ML_tracer_budget_init
 
@@ -277,7 +278,7 @@ subroutine ML_budget_set_state(CS, h, G, GV)
   type(ocean_grid_type),     intent(in) :: G  !< The ocean's grid structure
   type(verticalGrid_type),   intent(in) :: GV !< The ocean's vertical grid structure
   real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), &
-                             intent(in) :: h  !< Layer thicknesses [H ~> m]
+                             intent(in) :: h  !< Layer thicknesses [H ~> m or kg m-2]
 
   integer :: i, j, k, m, nz
 
@@ -308,11 +309,11 @@ subroutine ML_budget_stage_end(CS, stage, h, G, GV, h_passive, pen_SW_dT)
   type(ocean_grid_type),     intent(in) :: G     !< The ocean's grid structure
   type(verticalGrid_type),   intent(in) :: GV    !< The ocean's vertical grid structure
   real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), &
-                             intent(in) :: h     !< Layer thicknesses at the end of the stage [H ~> m]
+                             intent(in) :: h     !< Layer thicknesses at the end of the stage [H ~> m or kg m-2]
   real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), &
                    optional, intent(in) :: h_passive !< The layer thicknesses that go with the passive
                                                  !! tracers at the end of the stage, if they differ from h,
-                                                 !! as they do before their column physics [H ~> m]
+                                                 !! as they do before their column physics [H ~> m or kg m-2]
   real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), &
                    optional, intent(in) :: pen_SW_dT !< The part of the temperature change during this
                                                  !! stage due to penetrating shortwave radiation [C ~> degC],
@@ -342,16 +343,16 @@ subroutine group_stage_end(CS, grp, stage, h, G, GV, pen_SW_dT)
   type(ocean_grid_type),     intent(in)    :: G     !< The ocean's grid structure
   type(verticalGrid_type),   intent(in)    :: GV    !< The ocean's vertical grid structure
   real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), &
-                             intent(in)    :: h     !< Layer thicknesses at the end of the stage [H ~> m]
+                             intent(in)    :: h     !< Layer thicknesses at the end of the stage [H ~> m or kg m-2]
   real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), &
                    optional, intent(in)    :: pen_SW_dT !< The temperature change during this stage due
                                                     !! to penetrating shortwave radiation [C ~> degC]
 
   ! Local variables
   real :: wt_h(SZK_(GV)) ! The thickness of each layer at the end of the stage within the grid-following
-                   ! mixed layer region [H ~> m]
-  real :: V_gf     ! The thickness of the grid-following mixed layer region at the end of the stage [H ~> m]
-  real :: z_top    ! The thickness above the top of a layer in the reference state [H ~> m]
+                   ! mixed layer region [H ~> m or kg m-2]
+  real :: V_gf     ! The thickness of the grid-following mixed layer region at the end of the stage [H ~> m or kg m-2]
+  real :: z_top    ! The thickness above the top of a layer in the reference state [H ~> m or kg m-2]
   real :: wt       ! The fraction of a layer within the mixed layer in the reference state [nondim]
   real :: CH_gf    ! The tracer average over the grid-following region [CU ~> conc]
   real :: CH_new   ! The tracer average down to depth H below the new surface [CU ~> conc]
@@ -403,24 +404,28 @@ end subroutine group_stage_end
 !> Update the mixed layer depth used by the budget, attributing the resulting change in the
 !! mixed-layer-averaged tracers to entrainment.  This should be called immediately after the
 !! energetic PBL scheme has determined the new mixed layer depth.
-subroutine ML_budget_set_H(CS, BLD, h, G, GV, source, h_passive)
+subroutine ML_budget_set_H(CS, BLD, h, tv, G, GV, source, h_passive)
   type(ML_tracer_budget_CS), pointer    :: CS  !< The control structure for this module
   type(ocean_grid_type),     intent(in) :: G   !< The ocean's grid structure
   type(verticalGrid_type),   intent(in) :: GV  !< The ocean's vertical grid structure
   real, dimension(SZI_(G),SZJ_(G)), &
                              intent(in) :: BLD !< The new mixed layer depth [Z ~> m]
   real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), &
-                             intent(in) :: h   !< Layer thicknesses [H ~> m]
+                             intent(in) :: h   !< Layer thicknesses [H ~> m or kg m-2]
+  type(thermo_var_ptrs),     intent(in) :: tv  !< Thermodynamic variables, used to convert BLD to a
+                                               !! mass per unit area in non-Boussinesq mode
   integer,                   intent(in) :: source !< The scheme that provided BLD, ML_H_FROM_EPBL or
                                                !! ML_H_FROM_KPP.  Nothing is done unless this is the
                                                !! source of the mixed layer depth used by the budgets.
   real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), &
                    optional, intent(in) :: h_passive !< The layer thicknesses that go with the passive
-                                               !! tracers, if they differ from h [H ~> m]
+                                               !! tracers, if they differ from h [H ~> m or kg m-2]
 
   ! Local variables
   real :: CH_new   ! The tracer average with the new mixed layer depth [CU ~> conc]
-  integer :: i, j, m, nz
+  real :: dz(SZI_(G),SZK_(GV)) ! The vertical extent of the layers [Z ~> m]
+  real :: z_top    ! The depth of the top of a layer [Z ~> m]
+  integer :: i, j, k, m, nz
 
   if (.not.associated(CS)) return
   if (source /= CS%H_source) return
@@ -429,14 +434,36 @@ subroutine ML_budget_set_H(CS, BLD, h, G, GV, source, h_passive)
   call ML_budget_stage_end(CS, MLB_OTHER, h, G, GV, h_passive=h_passive)
   nz = GV%ke
 
-  do j=G%jsc,G%jec ; do i=G%isc,G%iec ; if (G%mask2dT(i,j) > 0.0) then
-    CS%H_ML(i,j) = max(GV%Z_to_H * BLD(i,j), 0.0)
+  do j=G%jsc,G%jec
+    if (.not.GV%Boussinesq) then
+      ! In non-Boussinesq mode the mixed layer is the mass per unit area in the top BLD of the water
+      ! column, found with the current density profile, and this mass is held fixed until the next call.
+      call thickness_to_dz(h, tv, dz, j, G, GV)
+      do i=G%isc,G%iec ; if (G%mask2dT(i,j) > 0.0) then
+        CS%H_ML(i,j) = 0.0 ; z_top = 0.0
+        do k=1,nz
+          if (z_top >= BLD(i,j)) exit
+          if (dz(i,k) > BLD(i,j) - z_top) then
+            CS%H_ML(i,j) = CS%H_ML(i,j) + h(i,j,k) * ((BLD(i,j) - z_top) / dz(i,k))
+          else
+            CS%H_ML(i,j) = CS%H_ML(i,j) + h(i,j,k)
+          endif
+          z_top = z_top + dz(i,k)
+        enddo
+      endif ; enddo
+    else
+      do i=G%isc,G%iec ; if (G%mask2dT(i,j) > 0.0) then
+        CS%H_ML(i,j) = max(GV%Z_to_H * BLD(i,j), 0.0)
+      endif ; enddo
+    endif
+  do i=G%isc,G%iec ; if (G%mask2dT(i,j) > 0.0) then
     do m=1,CS%ntr
       CH_new = column_mean(CS%H_ML(i,j), CS%h_ref(i,j,:,CS%group(m)), CS%Reg%Tr(m)%t(i,j,:), nz)
       CS%acc(i,j,MLB_ENTRAIN_H,m) = CS%acc(i,j,MLB_ENTRAIN_H,m) + (CH_new - CS%CH_ref(i,j,m))
       CS%CH_ref(i,j,m) = CH_new
     enddo
-  endif ; enddo ; enddo
+  endif ; enddo
+  enddo
 
 end subroutine ML_budget_set_H
 
@@ -448,7 +475,7 @@ subroutine ML_budget_post(CS, h, dt, G, GV)
   type(ocean_grid_type),     intent(in) :: G  !< The ocean's grid structure
   type(verticalGrid_type),   intent(in) :: GV !< The ocean's vertical grid structure
   real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), &
-                             intent(in) :: h  !< Layer thicknesses [H ~> m]
+                             intent(in) :: h  !< Layer thicknesses [H ~> m or kg m-2]
   real,                      intent(in) :: dt !< The interval since the previous posting [T ~> s]
 
   ! Local variables
@@ -506,17 +533,17 @@ end subroutine ML_tracer_budget_end
 !> Return the average of a tracer over the top D of a column, treating each layer as uniform.  If the
 !! column is thinner than D the column average is returned, and if D is zero the top-layer value is.
 function column_mean(D, h, C, nz) result(C_avg)
-  real,    intent(in) :: D      !< The thickness over which to average [H ~> m]
+  real,    intent(in) :: D      !< The thickness over which to average [H ~> m or kg m-2]
   integer, intent(in) :: nz     !< The number of layers
-  real,    intent(in) :: h(nz)  !< Layer thicknesses [H ~> m]
+  real,    intent(in) :: h(nz)  !< Layer thicknesses [H ~> m or kg m-2]
   real,    intent(in) :: C(nz)  !< Tracer concentrations [CU ~> conc]
   real                :: C_avg  !< The average tracer concentration [CU ~> conc]
 
   ! Local variables
-  real :: z_top    ! The thickness above the top of a layer [H ~> m]
-  real :: dh       ! The thickness of a layer within the averaging depth [H ~> m]
+  real :: z_top    ! The thickness above the top of a layer [H ~> m or kg m-2]
+  real :: dh       ! The thickness of a layer within the averaging depth [H ~> m or kg m-2]
   real :: tr_sum   ! The thickness-weighted tracer sum [CU H ~> conc m]
-  real :: h_sum    ! The thickness over which the sum is taken [H ~> m]
+  real :: h_sum    ! The thickness over which the sum is taken [H ~> m or kg m-2]
   integer :: k
 
   z_top = 0.0 ; tr_sum = 0.0 ; h_sum = 0.0
