@@ -7,6 +7,7 @@ use MOM_diag_mediator,   only : post_data, register_diag_field, diag_ctrl, time_
 use MOM_error_handler,   only : MOM_error, FATAL
 use MOM_file_parser,     only : get_param, log_version, param_file_type
 use MOM_grid,            only : ocean_grid_type
+use MOM_restart,         only : MOM_restart_CS, register_restart_field
 use MOM_unit_scaling,    only : unit_scale_type
 use MOM_variables,       only : thermo_var_ptrs
 use MOM_verticalGrid,    only : verticalGrid_type
@@ -15,7 +16,7 @@ implicit none ; private
 
 #include <MOM_memory.h>
 
-public ML_tracer_budget_init, ML_tracer_budget_end, ML_budget_set_state
+public ML_tracer_budget_init, ML_tracer_budget_end, ML_budget_set_state, register_ML_budget_restarts
 public ML_budget_stage_end, ML_budget_set_H, ML_budget_post
 
 !>@{ Identifiers of the stages of a thermodynamic time step at whose end the change in the
@@ -82,7 +83,34 @@ end type ML_tracer_budget_CS
 
 contains
 
-!> Initialize the mixed layer tracer budget diagnostics.  CS is only allocated if they are enabled.
+!> Register the mixed layer depth used by the mixed layer tracer budget diagnostics as a restart
+!! field, so that a restarted run reproduces the diagnostics of a continuous run.  CS is only
+!! allocated here if the diagnostics are enabled.
+subroutine register_ML_budget_restarts(G, GV, param_file, CS, restart_CS)
+  type(ocean_grid_type),     intent(in) :: G          !< The ocean's grid structure
+  type(verticalGrid_type),   intent(in) :: GV         !< The ocean's vertical grid structure
+  type(param_file_type),     intent(in) :: param_file !< A structure to parse for run-time parameters
+  type(ML_tracer_budget_CS), pointer    :: CS         !< The control structure for this module
+  type(MOM_restart_CS),      intent(inout) :: restart_CS !< MOM restart control structure
+
+  character(len=40) :: mdl = "MOM_ML_tracer_budget" ! This module's name.
+  logical :: use_diags, restart_H
+
+  if (associated(CS)) call MOM_error(FATAL, &
+      "register_ML_budget_restarts called with an associated control structure.")
+  call get_param(param_file, mdl, "ML_BUDGET_DIAGS", use_diags, default=.false., do_not_log=.true.)
+  if (.not.use_diags) return
+  call get_param(param_file, mdl, "ML_BUDGET_RESTART_H", restart_H, default=.true., do_not_log=.true.)
+
+  allocate(CS)
+  allocate(CS%H_ML(SZI_(G),SZJ_(G)), source=0.0)
+  if (restart_H) call register_restart_field(CS%H_ML, "ML_budget_H", .false., restart_CS, &
+      longname="Mixed layer depth used in the mixed layer tracer budgets", units="m", conversion=GV%H_to_m)
+
+end subroutine register_ML_budget_restarts
+
+!> Initialize the mixed layer tracer budget diagnostics.  CS is only allocated if they are enabled,
+!! and may already have been allocated by register_ML_budget_restarts.
 subroutine ML_tracer_budget_init(Time, G, GV, US, param_file, diag, CS)
   type(time_type), target,    intent(in)    :: Time       !< The current model time
   type(ocean_grid_type),      intent(in)    :: G          !< The ocean's grid structure
@@ -101,11 +129,8 @@ subroutine ML_tracer_budget_init(Time, G, GV, US, param_file, diag, CS)
   real :: conc_conv(NUM_TR)  ! Conversion factors from the tracers' internal units to their
                              ! output units [conc CU-1 ~> 1]
   real :: dt, dt_therm, dt_tr_adv ! Time steps [T ~> s]
-  logical :: use_diags, use_ePBL, use_legacy, use_ALE, diabatic_first, use_sppt, use_temperature
+  logical :: use_diags, restart_H, use_ePBL, use_legacy, use_ALE, diabatic_first, use_sppt, use_temperature
   integer :: m, s
-
-  if (associated(CS)) call MOM_error(FATAL, &
-      "ML_tracer_budget_init called with an associated control structure.")
 
   call log_version(param_file, mdl, version, &
       "Online diagnostics of the budget of mixed-layer-averaged tracer concentrations, with the "//&
@@ -115,6 +140,10 @@ subroutine ML_tracer_budget_init(Time, G, GV, US, param_file, diag, CS)
       "If true, enable the diagnostics of the budget of mixed-layer-averaged temperature and "//&
       "salinity, with the mixed layer depth given by the energetic PBL scheme.", default=.false.)
   if (.not.use_diags) return
+  call get_param(param_file, mdl, "ML_BUDGET_RESTART_H", restart_H, &
+      "If true, save the mixed layer depth used by the mixed layer tracer budget diagnostics in the "//&
+      "restart files, so that the diagnostics of a restarted run match those of a continuous run.  "//&
+      "Otherwise, the first time step after a restart has a spurious entrainment term.", default=.true.)
 
   ! Check that the model configuration is one for which the stages of the budget are complete.
   call get_param(param_file, mdl, "ENABLE_THERMODYNAMICS", use_temperature, default=.true., do_not_log=.true.)
@@ -147,10 +176,12 @@ subroutine ML_tracer_budget_init(Time, G, GV, US, param_file, diag, CS)
   if (abs(dt_tr_adv - dt_therm) > 1.0e-6*dt_therm) call MOM_error(FATAL, "ML_tracer_budget_init: "//&
       "ML_BUDGET_DIAGS requires DT_TRACER_ADVECT to equal DT_THERM.")
 
-  allocate(CS)
+  if (.not.associated(CS)) then
+    allocate(CS)
+    allocate(CS%H_ML(SZI_(G),SZJ_(G)), source=0.0)
+  endif
   CS%diag => diag
   allocate(CS%h_ref(SZI_(G),SZJ_(G),SZK_(GV)), source=0.0)
-  allocate(CS%H_ML(SZI_(G),SZJ_(G)), source=0.0)
   allocate(CS%CH_ref(SZI_(G),SZJ_(G),NUM_TR), source=0.0)
   allocate(CS%CH_post(SZI_(G),SZJ_(G),NUM_TR), source=0.0)
   allocate(CS%acc(SZI_(G),SZJ_(G),NUM_STAGES,NUM_TR), source=0.0)

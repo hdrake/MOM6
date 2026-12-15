@@ -36,6 +36,7 @@ use MOM_energetic_PBL,       only : energetic_PBL, energetic_PBL_init
 use MOM_energetic_PBL,       only : energetic_PBL_end, energetic_PBL_CS
 use MOM_energetic_PBL,       only : energetic_PBL_get_MLD
 use MOM_ML_tracer_budget,    only : ML_tracer_budget_CS, ML_tracer_budget_init, ML_tracer_budget_end
+use MOM_ML_tracer_budget,    only : register_ML_budget_restarts
 use MOM_ML_tracer_budget,    only : ML_budget_stage_end, ML_budget_set_H, MLB_FRAZIL, MLB_GEOTHERM
 use MOM_ML_tracer_budget,    only : MLB_BFLUX, MLB_VMIX, MLB_SPONGE, MLB_OTHER
 use MOM_entrain_diffusive,   only : entrainment_diffusive, entrain_diffusive_init
@@ -3933,6 +3934,8 @@ subroutine register_diabatic_restarts(G, GV, US, param_file, int_tide_CSp, resta
   endif
 
   call register_KPP_restarts(G, param_file, restart_CSp, CS%KPP_CSp)
+
+  call register_ML_budget_restarts(G, GV, param_file, CS%ML_budget, restart_CSp)
 
 end subroutine register_diabatic_restarts
 
