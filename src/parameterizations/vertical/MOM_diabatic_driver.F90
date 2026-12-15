@@ -39,7 +39,7 @@ use MOM_ML_tracer_budget,    only : ML_tracer_budget_CS, ML_tracer_budget_init, 
 use MOM_ML_tracer_budget,    only : register_ML_budget_restarts
 use MOM_ML_tracer_budget,    only : ML_budget_stage_end, ML_budget_set_H, MLB_FRAZIL, MLB_GEOTHERM
 use MOM_ML_tracer_budget,    only : MLB_BFLUX, MLB_VMIX, MLB_COLUMN, MLB_SPONGE, MLB_OTHER, MLB_SPPT
-use MOM_ML_tracer_budget,    only : ML_H_FROM_EPBL, ML_H_FROM_KPP
+use MOM_ML_tracer_budget,    only : ML_H_FROM_EPBL, ML_H_FROM_KPP, ML_budget_set_H_from_density
 use MOM_entrain_diffusive,   only : entrainment_diffusive, entrain_diffusive_init
 use MOM_entrain_diffusive,   only : entrain_diffusive_CS
 use MOM_EOS,                 only : calculate_density, calculate_density_derivs, calculate_TFreeze
@@ -508,6 +508,9 @@ subroutine diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, &
     deallocate(h_in, t_in, s_in)
     call ML_budget_stage_end(CS%ML_budget, MLB_SPPT, h, G, GV)
   endif
+
+  ! Update the mixed layer depth used by the tracer budgets if it is set from a density threshold.
+  call ML_budget_set_H_from_density(CS%ML_budget, h, tv, G, GV, US)
 
   ! Diagnose mixed layer depths.
   call enable_averages(dt, Time_end, CS%diag)

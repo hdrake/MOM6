@@ -4,6 +4,7 @@ module MOM_ML_tracer_budget
 ! This file is part of MOM6. See LICENSE.md for the license.
 
 use MOM_diag_mediator,    only : post_data, register_diag_field, diag_ctrl, time_type
+use MOM_diagnose_MLD,     only : diagnoseMLDbyDensityDifference
 use MOM_error_handler,    only : MOM_error, FATAL
 use MOM_file_parser,      only : get_param, log_version, param_file_type
 use MOM_grid,             only : ocean_grid_type
@@ -19,7 +20,8 @@ implicit none ; private
 #include <MOM_memory.h>
 
 public register_ML_budget_restarts, ML_tracer_budget_init, ML_budget_register_tracers
-public ML_budget_set_state, ML_budget_stage_end, ML_budget_set_H, ML_budget_post, ML_tracer_budget_end
+public ML_budget_set_state, ML_budget_stage_end, ML_budget_set_H, ML_budget_set_H_from_density
+public ML_budget_post, ML_tracer_budget_end
 
 !>@{ Identifiers of the stages of a thermodynamic time step at whose end the change in the
 !! mixed-layer-averaged tracer concentrations is evaluated.
@@ -70,6 +72,8 @@ character(len=80), parameter :: stage_desc(NUM_STAGES) = (/ &
 !>@{ Sources of the mixed layer depth used by the budgets
 integer, parameter, public :: ML_H_FROM_EPBL = 1 !< The mixed layer depth diagnosed by the energetic PBL scheme
 integer, parameter, public :: ML_H_FROM_KPP  = 2 !< The boundary layer depth diagnosed by KPP
+integer, parameter, public :: ML_H_FROM_DENSITY = 3 !< The depth where the potential density exceeds its
+                                                   !! value at a reference depth by a threshold
 !>@}
 
 !>@{ Groups of tracers that share a reference thickness
@@ -84,7 +88,12 @@ type, public :: ML_tracer_budget_CS ; private
   logical :: initialized = .false. !< True once the reference state has been set
   integer :: ntr = 0               !< The number of tracers whose budgets are diagnosed
   integer :: ind_T = 0             !< The index of temperature in the tracer registry, or 0
-  integer :: H_source = ML_H_FROM_EPBL !< The source of the mixed layer depth, ML_H_FROM_EPBL or ML_H_FROM_KPP
+  integer :: H_source = ML_H_FROM_EPBL !< The source of the mixed layer depth, ML_H_FROM_EPBL,
+                                   !! ML_H_FROM_KPP or ML_H_FROM_DENSITY
+  real :: drho_ML = 0.0            !< The potential density difference from the reference depth that
+                                   !! defines the base of the mixed layer with ML_H_FROM_DENSITY [R ~> kg m-3]
+  real :: z_ref_ML = 0.0           !< The reference depth for the potential density difference with
+                                   !! ML_H_FROM_DENSITY [Z ~> m]
   type(tracer_registry_type), pointer :: Reg => NULL() !< The tracer registry
   integer, allocatable :: group(:) !< The thickness group of each tracer
   real, allocatable :: H_ML(:,:)   !< The mixed layer thickness currently in use [H ~> m or kg m-2]
@@ -167,7 +176,10 @@ subroutine ML_tracer_budget_init(Time, G, GV, US, param_file, diag, CS)
   call get_param(param_file, mdl, "ML_BUDGET_H_SOURCE", H_source_str, &
       "The source of the mixed layer depth used by the mixed layer tracer budgets:\n"//&
       "\t EPBL - the mixed layer depth diagnosed by the energetic PBL scheme\n"//&
-      "\t KPP - the boundary layer depth diagnosed by KPP", default=H_source_dflt)
+      "\t KPP - the boundary layer depth diagnosed by KPP\n"//&
+      "\t DENSITY - the depth at which the potential density first exceeds its value at "//&
+      "ML_BUDGET_DENSITY_REF_DEPTH by ML_BUDGET_DENSITY_DIFF, found at the end of each "//&
+      "thermodynamic step", default=H_source_dflt)
   call get_param(param_file, mdl, "ML_BUDGET_RESTART_H", restart_H, &
       "If true, save the mixed layer depth used by the mixed layer tracer budget diagnostics in the "//&
       "restart files, so that the diagnostics of a restarted run match those of a continuous run.  "//&
@@ -186,6 +198,7 @@ subroutine ML_tracer_budget_init(Time, G, GV, US, param_file, diag, CS)
     case ("KPP")
       if (.not.use_KPP) call MOM_error(FATAL, "ML_tracer_budget_init: "//&
           "ML_BUDGET_H_SOURCE = KPP requires USE_KPP = True.")
+    case ("DENSITY")
     case default
       call MOM_error(FATAL, "ML_tracer_budget_init: Unrecognized ML_BUDGET_H_SOURCE "//trim(H_source_str)//".")
   end select
@@ -197,7 +210,16 @@ subroutine ML_tracer_budget_init(Time, G, GV, US, param_file, diag, CS)
     allocate(CS%H_ML(SZI_(G),SZJ_(G)), source=0.0)
   endif
   CS%diag => diag
-  CS%H_source = ML_H_FROM_EPBL ; if (trim(H_source_str) == "KPP") CS%H_source = ML_H_FROM_KPP
+  CS%H_source = ML_H_FROM_EPBL
+  if (trim(H_source_str) == "KPP") CS%H_source = ML_H_FROM_KPP
+  if (trim(H_source_str) == "DENSITY") CS%H_source = ML_H_FROM_DENSITY
+  call get_param(param_file, mdl, "ML_BUDGET_DENSITY_DIFF", CS%drho_ML, &
+      "The potential density difference from its value at ML_BUDGET_DENSITY_REF_DEPTH that defines "//&
+      "the base of the mixed layer with ML_BUDGET_H_SOURCE = DENSITY.", &
+      units="kg m-3", default=0.03, scale=US%kg_m3_to_R, do_not_log=(CS%H_source /= ML_H_FROM_DENSITY))
+  call get_param(param_file, mdl, "ML_BUDGET_DENSITY_REF_DEPTH", CS%z_ref_ML, &
+      "The depth of the reference potential density with ML_BUDGET_H_SOURCE = DENSITY.", &
+      units="m", default=0.0, scale=US%m_to_Z, do_not_log=(CS%H_source /= ML_H_FROM_DENSITY))
   allocate(CS%h_ref(SZI_(G),SZJ_(G),SZK_(GV),2), source=0.0)
 
   CS%id_H = register_diag_field('ocean_model', 'ML_budget_H', diag%axesT1, Time, &
@@ -414,9 +436,10 @@ subroutine ML_budget_set_H(CS, BLD, h, tv, G, GV, source, h_passive)
                              intent(in) :: h   !< Layer thicknesses [H ~> m or kg m-2]
   type(thermo_var_ptrs),     intent(in) :: tv  !< Thermodynamic variables, used to convert BLD to a
                                                !! mass per unit area in non-Boussinesq mode
-  integer,                   intent(in) :: source !< The scheme that provided BLD, ML_H_FROM_EPBL or
-                                               !! ML_H_FROM_KPP.  Nothing is done unless this is the
-                                               !! source of the mixed layer depth used by the budgets.
+  integer,                   intent(in) :: source !< The scheme that provided BLD, ML_H_FROM_EPBL,
+                                               !! ML_H_FROM_KPP or ML_H_FROM_DENSITY.  Nothing is done
+                                               !! unless this is the source of the mixed layer depth
+                                               !! used by the budgets.
   real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), &
                    optional, intent(in) :: h_passive !< The layer thicknesses that go with the passive
                                                !! tracers, if they differ from h [H ~> m or kg m-2]
@@ -466,6 +489,28 @@ subroutine ML_budget_set_H(CS, BLD, h, tv, G, GV, source, h_passive)
   enddo
 
 end subroutine ML_budget_set_H
+
+!> Set the mixed layer depth from a potential density threshold, if that is the source of the mixed
+!! layer depth used by the budgets.  This should be called at the end of the diabatic processes.
+subroutine ML_budget_set_H_from_density(CS, h, tv, G, GV, US)
+  type(ML_tracer_budget_CS), pointer    :: CS  !< The control structure for this module
+  type(ocean_grid_type),     intent(in) :: G   !< The ocean's grid structure
+  type(verticalGrid_type),   intent(in) :: GV  !< The ocean's vertical grid structure
+  type(unit_scale_type),     intent(in) :: US  !< A dimensional unit scaling type
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), &
+                             intent(in) :: h   !< Layer thicknesses [H ~> m or kg m-2]
+  type(thermo_var_ptrs),     intent(in) :: tv  !< Thermodynamic variables
+
+  ! Local variables
+  real :: MLD(SZI_(G),SZJ_(G)) ! The depth of the density-threshold mixed layer [Z ~> m]
+
+  if (.not.associated(CS)) return
+  if (CS%H_source /= ML_H_FROM_DENSITY) return
+  call diagnoseMLDbyDensityDifference(-1, h, tv, CS%drho_ML, G, GV, US, CS%diag, CS%z_ref_ML, -1, -1, &
+                                      MLD_out=MLD)
+  call ML_budget_set_H(CS, MLD, h, tv, G, GV, ML_H_FROM_DENSITY)
+
+end subroutine ML_budget_set_H_from_density
 
 !> Post the mixed layer tracer budget diagnostics, as averages over the interval dt since the
 !! previous posting.  This should be called where the model state is synchronized, within an
