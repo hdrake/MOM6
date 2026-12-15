@@ -66,6 +66,11 @@ character(len=80), parameter :: stage_desc(NUM_STAGES) = (/ &
     "vertical advection through a mixed layer base that moves with the free surface  ", &
     "absorption of penetrating shortwave radiation                                   " /)
 
+!>@{ Sources of the mixed layer depth used by the budgets
+integer, parameter, public :: ML_H_FROM_EPBL = 1 !< The mixed layer depth diagnosed by the energetic PBL scheme
+integer, parameter, public :: ML_H_FROM_KPP  = 2 !< The boundary layer depth diagnosed by KPP
+!>@}
+
 !>@{ Groups of tracers that share a reference thickness
 integer, parameter :: GRP_ACTIVE  = 1 !< Temperature and salinity, which the diabatic driver updates directly
 integer, parameter :: GRP_PASSIVE = 2 !< Other tracers, which are updated by the tracer packages' column
@@ -78,6 +83,7 @@ type, public :: ML_tracer_budget_CS ; private
   logical :: initialized = .false. !< True once the reference state has been set
   integer :: ntr = 0               !< The number of tracers whose budgets are diagnosed
   integer :: ind_T = 0             !< The index of temperature in the tracer registry, or 0
+  integer :: H_source = ML_H_FROM_EPBL !< The source of the mixed layer depth, ML_H_FROM_EPBL or ML_H_FROM_KPP
   type(tracer_registry_type), pointer :: Reg => NULL() !< The tracer registry
   integer, allocatable :: group(:) !< The thickness group of each tracer
   real, allocatable :: H_ML(:,:)   !< The mixed layer thickness currently in use [H ~> m]
@@ -141,16 +147,25 @@ subroutine ML_tracer_budget_init(Time, G, GV, US, param_file, diag, CS)
   ! This include declares and sets the variable "version".
 # include "version_variable.h"
   character(len=40) :: mdl = "MOM_ML_tracer_budget" ! This module's name.
-  logical :: use_diags, restart_H, use_ePBL, use_ALE, use_temperature
+  logical :: use_diags, restart_H, use_ePBL, use_KPP, use_ALE, use_temperature
+  character(len=16) :: H_source_str ! The name of the source of the mixed layer depth
+  character(len=16) :: H_source_dflt ! The default for H_source_str
 
   call log_version(param_file, mdl, version, &
       "Online diagnostics of the budgets of mixed-layer-averaged tracer concentrations, with the "//&
-      "mixed layer depth taken from the energetic PBL scheme. The budgets are evaluated by "//&
+      "mixed layer depth taken from a boundary layer scheme. The budgets are evaluated by "//&
       "differencing the mixed-layer averages at the end of each stage of the time step.")
   call get_param(param_file, mdl, "ML_BUDGET_DIAGS", use_diags, &
       "If true, enable the diagnostics of the budgets of mixed-layer-averaged temperature, salinity "//&
-      "and other tracers, with the mixed layer depth given by the energetic PBL scheme.", default=.false.)
+      "and other tracers, with the mixed layer depth given by a boundary layer scheme.", default=.false.)
   if (.not.use_diags) return
+  call get_param(param_file, mdl, "ENERGETICS_SFC_PBL", use_ePBL, default=.false., do_not_log=.true.)
+  call get_param(param_file, mdl, "USE_KPP", use_KPP, default=.false., do_not_log=.true.)
+  H_source_dflt = "EPBL" ; if (use_KPP .and. .not.use_ePBL) H_source_dflt = "KPP"
+  call get_param(param_file, mdl, "ML_BUDGET_H_SOURCE", H_source_str, &
+      "The source of the mixed layer depth used by the mixed layer tracer budgets:\n"//&
+      "\t EPBL - the mixed layer depth diagnosed by the energetic PBL scheme\n"//&
+      "\t KPP - the boundary layer depth diagnosed by KPP", default=H_source_dflt)
   call get_param(param_file, mdl, "ML_BUDGET_RESTART_H", restart_H, &
       "If true, save the mixed layer depth used by the mixed layer tracer budget diagnostics in the "//&
       "restart files, so that the diagnostics of a restarted run match those of a continuous run.  "//&
@@ -158,15 +173,22 @@ subroutine ML_tracer_budget_init(Time, G, GV, US, param_file, diag, CS)
 
   ! Check that the model configuration is one for which the stages of the budget are complete.
   call get_param(param_file, mdl, "ENABLE_THERMODYNAMICS", use_temperature, default=.true., do_not_log=.true.)
-  call get_param(param_file, mdl, "ENERGETICS_SFC_PBL", use_ePBL, default=.false., do_not_log=.true.)
   call get_param(param_file, mdl, "USE_REGRIDDING", use_ALE, default=.false., do_not_log=.true.)
 
   if (.not.use_temperature) call MOM_error(FATAL, "ML_tracer_budget_init: "//&
       "ML_BUDGET_DIAGS requires ENABLE_THERMODYNAMICS = True.")
   if (.not.GV%Boussinesq) call MOM_error(FATAL, "ML_tracer_budget_init: "//&
       "ML_BUDGET_DIAGS is only implemented for Boussinesq configurations.")
-  if (.not.use_ePBL) call MOM_error(FATAL, "ML_tracer_budget_init: "//&
-      "ML_BUDGET_DIAGS requires ENERGETICS_SFC_PBL = True, which provides the mixed layer depth.")
+  select case (trim(H_source_str))
+    case ("EPBL")
+      if (.not.use_ePBL) call MOM_error(FATAL, "ML_tracer_budget_init: "//&
+          "ML_BUDGET_H_SOURCE = EPBL requires ENERGETICS_SFC_PBL = True.")
+    case ("KPP")
+      if (.not.use_KPP) call MOM_error(FATAL, "ML_tracer_budget_init: "//&
+          "ML_BUDGET_H_SOURCE = KPP requires USE_KPP = True.")
+    case default
+      call MOM_error(FATAL, "ML_tracer_budget_init: Unrecognized ML_BUDGET_H_SOURCE "//trim(H_source_str)//".")
+  end select
   if (.not.use_ALE) call MOM_error(FATAL, "ML_tracer_budget_init: "//&
       "ML_BUDGET_DIAGS requires USE_REGRIDDING = True.")
 
@@ -175,6 +197,7 @@ subroutine ML_tracer_budget_init(Time, G, GV, US, param_file, diag, CS)
     allocate(CS%H_ML(SZI_(G),SZJ_(G)), source=0.0)
   endif
   CS%diag => diag
+  CS%H_source = ML_H_FROM_EPBL ; if (trim(H_source_str) == "KPP") CS%H_source = ML_H_FROM_KPP
   allocate(CS%h_ref(SZI_(G),SZJ_(G),SZK_(GV),2), source=0.0)
 
   CS%id_H = register_diag_field('ocean_model', 'ML_budget_H', diag%axesT1, Time, &
@@ -380,7 +403,7 @@ end subroutine group_stage_end
 !> Update the mixed layer depth used by the budget, attributing the resulting change in the
 !! mixed-layer-averaged tracers to entrainment.  This should be called immediately after the
 !! energetic PBL scheme has determined the new mixed layer depth.
-subroutine ML_budget_set_H(CS, BLD, h, G, GV, h_passive)
+subroutine ML_budget_set_H(CS, BLD, h, G, GV, source, h_passive)
   type(ML_tracer_budget_CS), pointer    :: CS  !< The control structure for this module
   type(ocean_grid_type),     intent(in) :: G   !< The ocean's grid structure
   type(verticalGrid_type),   intent(in) :: GV  !< The ocean's vertical grid structure
@@ -388,6 +411,9 @@ subroutine ML_budget_set_H(CS, BLD, h, G, GV, h_passive)
                              intent(in) :: BLD !< The new mixed layer depth [Z ~> m]
   real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), &
                              intent(in) :: h   !< Layer thicknesses [H ~> m]
+  integer,                   intent(in) :: source !< The scheme that provided BLD, ML_H_FROM_EPBL or
+                                               !! ML_H_FROM_KPP.  Nothing is done unless this is the
+                                               !! source of the mixed layer depth used by the budgets.
   real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), &
                    optional, intent(in) :: h_passive !< The layer thicknesses that go with the passive
                                                !! tracers, if they differ from h [H ~> m]
@@ -397,6 +423,7 @@ subroutine ML_budget_set_H(CS, BLD, h, G, GV, h_passive)
   integer :: i, j, m, nz
 
   if (.not.associated(CS)) return
+  if (source /= CS%H_source) return
   ! Any changes since the end of the previous stage are recorded as unattributed.  This also sets
   ! the reference thicknesses of each group to h or h_passive.
   call ML_budget_stage_end(CS, MLB_OTHER, h, G, GV, h_passive=h_passive)

@@ -39,6 +39,7 @@ use MOM_ML_tracer_budget,    only : ML_tracer_budget_CS, ML_tracer_budget_init, 
 use MOM_ML_tracer_budget,    only : register_ML_budget_restarts
 use MOM_ML_tracer_budget,    only : ML_budget_stage_end, ML_budget_set_H, MLB_FRAZIL, MLB_GEOTHERM
 use MOM_ML_tracer_budget,    only : MLB_BFLUX, MLB_VMIX, MLB_COLUMN, MLB_SPONGE, MLB_OTHER, MLB_SPPT
+use MOM_ML_tracer_budget,    only : ML_H_FROM_EPBL, ML_H_FROM_KPP
 use MOM_entrain_diffusive,   only : entrainment_diffusive, entrain_diffusive_init
 use MOM_entrain_diffusive,   only : entrain_diffusive_CS
 use MOM_EOS,                 only : calculate_density, calculate_density_derivs, calculate_TFreeze
@@ -792,6 +793,7 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
     endif
 
     call KPP_get_BLD(CS%KPP_CSp, BLD(:,:), G, US)
+    call ML_budget_set_H(CS%ML_budget, BLD, h, G, GV, ML_H_FROM_KPP)
     if (associated(visc%Lam2)) then
       call KPP_get_Lam2(CS%KPP_CSp, Lam2(:,:), G, US)
     endif
@@ -954,7 +956,7 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
                        CS%ePBL, stoch_CS, dSV_dT, dSV_dS, cTKE, SkinBuoyFlux, BBL_BuoyFlux, waves=waves)
 
     call energetic_PBL_get_MLD(CS%ePBL, BLD(:,:), G, US)
-    call ML_budget_set_H(CS%ML_budget, BLD, h, G, GV, h_passive=h_orig)
+    call ML_budget_set_H(CS%ML_budget, BLD, h, G, GV, ML_H_FROM_EPBL, h_passive=h_orig)
     ! If visc%MLD or visc%h_ML exist, copy ePBL's BLD into them with appropriate conversions.
     if (associated(visc%h_ML)) call convert_MLD_to_ML_thickness(BLD, h, visc%h_ML, tv, G, GV)
     if (associated(visc%MLD)) visc%MLD(:,:) = BLD(:,:)
@@ -991,9 +993,20 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
     endif
 
   else
-    call applyBoundaryFluxesInOut(CS%diabatic_aux_CSp, G, GV, US, dt, fluxes, CS%optics, &
-                                  optics_nbands(CS%optics), h, tv, CS%aggregate_FW_forcing, &
-                                  CS%evap_CFL_limit, CS%minimum_forcing_depth, MLD_h=visc%h_ML_param)
+    if (associated(CS%ML_budget)) then
+      ! Also determine the heating by penetrating shortwave radiation for the mixed layer budget.
+      allocate(pen_SW_dT(SZI_(G),SZJ_(G),SZK_(GV)), source=0.0)
+      call applyBoundaryFluxesInOut(CS%diabatic_aux_CSp, G, GV, US, dt, fluxes, CS%optics, &
+                                    optics_nbands(CS%optics), h, tv, CS%aggregate_FW_forcing, &
+                                    CS%evap_CFL_limit, CS%minimum_forcing_depth, MLD_h=visc%h_ML_param, &
+                                    pen_SW_dT=pen_SW_dT)
+      call ML_budget_stage_end(CS%ML_budget, MLB_BFLUX, h, G, GV, h_passive=h_orig, pen_SW_dT=pen_SW_dT)
+      deallocate(pen_SW_dT)
+    else
+      call applyBoundaryFluxesInOut(CS%diabatic_aux_CSp, G, GV, US, dt, fluxes, CS%optics, &
+                                    optics_nbands(CS%optics), h, tv, CS%aggregate_FW_forcing, &
+                                    CS%evap_CFL_limit, CS%minimum_forcing_depth, MLD_h=visc%h_ML_param)
+    endif
 
     ! Find the vertical distances across layers, which may have been modified by the net surface flux
     call thickness_to_dz(h, tv, dz, G, GV, US)
@@ -1472,6 +1485,7 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
 
 
     call KPP_get_BLD(CS%KPP_CSp, BLD(:,:), G, US)
+    call ML_budget_set_H(CS%ML_budget, BLD, h, G, GV, ML_H_FROM_KPP)
     if (associated(visc%Lam2)) then
       call KPP_get_Lam2(CS%KPP_CSp, Lam2(:,:), G, US)
     endif
@@ -1568,7 +1582,7 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
                        CS%ePBL, stoch_CS, dSV_dT, dSV_dS, cTKE, SkinBuoyFlux, BBL_BuoyFlux, waves=waves)
 
     call energetic_PBL_get_MLD(CS%ePBL, BLD(:,:), G, US)
-    call ML_budget_set_H(CS%ML_budget, BLD, h, G, GV, h_passive=h_orig)
+    call ML_budget_set_H(CS%ML_budget, BLD, h, G, GV, ML_H_FROM_EPBL, h_passive=h_orig)
     ! If visc%MLD or visc%h_ML exist, copy ePBL's BLD into them with appropriate conversions.
     if (associated(visc%h_ML)) call convert_MLD_to_ML_thickness(BLD, h, visc%h_ML, tv, G, GV)
     if (associated(visc%MLD)) visc%MLD(:,:) = BLD(:,:)
@@ -1596,9 +1610,20 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
     endif
 
   else
-    call applyBoundaryFluxesInOut(CS%diabatic_aux_CSp, G, GV, US, dt, fluxes, CS%optics, &
-                                  optics_nbands(CS%optics), h, tv, CS%aggregate_FW_forcing, &
-                                  CS%evap_CFL_limit, CS%minimum_forcing_depth, MLD_h=visc%h_ML_param)
+    if (associated(CS%ML_budget)) then
+      ! Also determine the heating by penetrating shortwave radiation for the mixed layer budget.
+      allocate(pen_SW_dT(SZI_(G),SZJ_(G),SZK_(GV)), source=0.0)
+      call applyBoundaryFluxesInOut(CS%diabatic_aux_CSp, G, GV, US, dt, fluxes, CS%optics, &
+                                    optics_nbands(CS%optics), h, tv, CS%aggregate_FW_forcing, &
+                                    CS%evap_CFL_limit, CS%minimum_forcing_depth, MLD_h=visc%h_ML_param, &
+                                    pen_SW_dT=pen_SW_dT)
+      call ML_budget_stage_end(CS%ML_budget, MLB_BFLUX, h, G, GV, h_passive=h_orig, pen_SW_dT=pen_SW_dT)
+      deallocate(pen_SW_dT)
+    else
+      call applyBoundaryFluxesInOut(CS%diabatic_aux_CSp, G, GV, US, dt, fluxes, CS%optics, &
+                                    optics_nbands(CS%optics), h, tv, CS%aggregate_FW_forcing, &
+                                    CS%evap_CFL_limit, CS%minimum_forcing_depth, MLD_h=visc%h_ML_param)
+    endif
 
   endif   ! endif for CS%use_energetic_PBL
 
