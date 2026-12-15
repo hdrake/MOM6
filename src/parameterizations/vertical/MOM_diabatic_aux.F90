@@ -698,7 +698,7 @@ end subroutine set_pen_shortwave
 subroutine applyBoundaryFluxesInOut(CS, G, GV, US, dt, fluxes, optics, nsw, h, tv, &
                                     aggregate_FW_forcing, evap_CFL_limit, &
                                     minimum_forcing_depth, cTKE, dSV_dT, dSV_dS, &
-                                    SkinBuoyFlux, MLD_h)
+                                    SkinBuoyFlux, MLD_h, pen_SW_dT)
   type(diabatic_aux_CS),   pointer       :: CS !< Control structure for diabatic_aux
   type(ocean_grid_type),   intent(in)    :: G  !< Grid structure
   type(verticalGrid_type), intent(in)    :: GV !< ocean vertical grid structure
@@ -730,6 +730,9 @@ subroutine applyBoundaryFluxesInOut(CS, G, GV, US, dt, fluxes, optics, nsw, h, t
                  optional, intent(out)   :: SkinBuoyFlux !< Buoyancy flux at surface [Z2 T-3 ~> m2 s-3].
   real, dimension(:,:), &
                  optional, pointer       :: MLD_h !< Mixed layer thickness for brine plumes [H ~> m or kg m-2]
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), &
+                 optional, intent(out)   :: pen_SW_dT !< The temperature change in each layer due to the
+                                               !! absorption of penetrating shortwave radiation [C ~> degC]
 
   ! Local variables
   integer, parameter :: maxGroundings = 5
@@ -878,7 +881,7 @@ subroutine applyBoundaryFluxesInOut(CS, G, GV, US, dt, fluxes, optics, nsw, h, t
   !$OMP                                  minimum_forcing_depth,evap_CFL_limit,dt,EOSdom,   &
   !$OMP                                  calculate_buoyancy,netPen_rate,SkinBuoyFlux,GoRho,&
   !$OMP                                  calculate_energetics,dSV_dT,dSV_dS,cTKE,g_Hconv2, &
-  !$OMP                                  EnthalpyConst,MLD_h,np1,inp1)                     &
+  !$OMP                                  EnthalpyConst,MLD_h,np1,inp1,pen_SW_dT)           &
   !$OMP                          private(opacityBand,h2d,T2d,netMassInOut,netMassOut,      &
   !$OMP                                  netHeat,netSalt,Pen_SW_bnd,fractionOfForcing,     &
   !$OMP                                  IforcingDepthScale,g_conv,dSpV_dT,dSpV_dS,        &
@@ -1340,6 +1343,10 @@ subroutine applyBoundaryFluxesInOut(CS, G, GV, US, dt, fluxes, optics, nsw, h, t
       enddo
     endif
 
+    if (present(pen_SW_dT)) then
+      do k=1,nz ; do i=is,ie ; pen_SW_dT(i,j,k) = T2d(i,k) ; enddo ; enddo
+    endif
+
     if (calculate_energetics) then
       call absorbRemainingSW(G, GV, US, h2d, opacityBand, nsw, optics, j, dt, H_limit_fluxes, &
                              .false., .true., T2d, Pen_SW_bnd, TKE=pen_TKE_2d, dSV_dT=dSV_dT_2d)
@@ -1350,6 +1357,10 @@ subroutine applyBoundaryFluxesInOut(CS, G, GV, US, dt, fluxes, optics, nsw, h, t
     else
       call absorbRemainingSW(G, GV, US, h2d, opacityBand, nsw, optics, j, dt, H_limit_fluxes, &
                              .false., .true., T2d, Pen_SW_bnd)
+    endif
+
+    if (present(pen_SW_dT)) then
+      do k=1,nz ; do i=is,ie ; pen_SW_dT(i,j,k) = T2d(i,k) - pen_SW_dT(i,j,k) ; enddo ; enddo
     endif
 
 
