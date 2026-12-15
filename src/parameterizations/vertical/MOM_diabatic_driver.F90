@@ -35,6 +35,9 @@ use MOM_domains,             only : create_group_pass, do_group_pass, group_pass
 use MOM_energetic_PBL,       only : energetic_PBL, energetic_PBL_init
 use MOM_energetic_PBL,       only : energetic_PBL_end, energetic_PBL_CS
 use MOM_energetic_PBL,       only : energetic_PBL_get_MLD
+use MOM_ML_tracer_budget,    only : ML_tracer_budget_CS, ML_tracer_budget_init, ML_tracer_budget_end
+use MOM_ML_tracer_budget,    only : ML_budget_stage_end, ML_budget_set_H, MLB_FRAZIL, MLB_GEOTHERM
+use MOM_ML_tracer_budget,    only : MLB_BFLUX, MLB_VMIX, MLB_SPONGE, MLB_OTHER
 use MOM_entrain_diffusive,   only : entrainment_diffusive, entrain_diffusive_init
 use MOM_entrain_diffusive,   only : entrain_diffusive_CS
 use MOM_EOS,                 only : calculate_density, calculate_density_derivs, calculate_TFreeze
@@ -256,6 +259,8 @@ type, public :: diabatic_CS ; private
   type(oda_incupd_CS),          pointer :: oda_incupd_CSp        => NULL() !< Control structure for a child module
   type(int_tide_CS),            pointer :: int_tide_CSp          => NULL() !< Control structure for a child module
   type(vbf_CS),                 pointer :: VBF                   => NULL() !< Control structure for a child module
+  type(ML_tracer_budget_CS),    pointer :: ML_budget             => NULL() !< Control structure for the mixed
+                                                         !! layer tracer budget diagnostics
 
 
   type(bulkmixedlayer_CS) :: bulkmixedlayer         !< Bulk mixed layer control structure
@@ -391,6 +396,7 @@ subroutine diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, &
     else
       call make_frazil(h, tv, G, GV, US, CS%diabatic_aux_CSp, halo=CS%halo_TS_diff)
     endif
+    call ML_budget_stage_end(CS%ML_budget, MLB_FRAZIL, h, tv, G, GV)
     if (showCallTree) call callTree_waypoint("done with 1st make_frazil (diabatic)")
 
     if (CS%frazil_tendency_diag) then
@@ -451,6 +457,7 @@ subroutine diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, &
     else
       call make_frazil(h, tv, G, GV, US, CS%diabatic_aux_CSp)
     endif
+    call ML_budget_stage_end(CS%ML_budget, MLB_FRAZIL, h, tv, G, GV)
 
     if (CS%frazil_tendency_diag) then
       call diagnose_frazil_tendency(tv, h, temp_diag, 0.5*dt, G, GV, US, CS)
@@ -1327,6 +1334,7 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
   if (CS%use_geothermal) then
     call cpu_clock_begin(id_clock_geothermal)
     call geothermal_in_place(h, tv, dt, G, GV, US, CS%geothermal, BBL_buoyflux, halo=CS%halo_TS_diff)
+    call ML_budget_stage_end(CS%ML_budget, MLB_GEOTHERM, h, tv, G, GV)
     call cpu_clock_end(id_clock_geothermal)
     if (showCallTree) call callTree_waypoint("geothermal (diabatic)")
     if (CS%debugConservation) call MOM_state_stats('geothermal', u, v, h, tv%T, tv%S, G, GV, US)
@@ -1467,6 +1475,7 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
                                     dt, tv%tr_T, tv%T, tv%C_p)
     call KPP_NonLocalTransport_saln(CS%KPP_CSp, G, GV, h, KPP_NLTscalar, KPP_salt_flux, &
                                     dt, tv%tr_S, tv%S)
+    call ML_budget_stage_end(CS%ML_budget, MLB_VMIX, h, tv, G, GV)
     call cpu_clock_end(id_clock_kpp)
     if (showCallTree) call callTree_waypoint("done with KPP_applyNonLocalTransport (diabatic)")
     if (CS%debugConservation) call MOM_state_stats('KPP_applyNonLocalTransport', u, v, h, tv%T, tv%S, G, GV, US)
@@ -1505,6 +1514,7 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
     call applyBoundaryFluxesInOut(CS%diabatic_aux_CSp, G, GV, US, dt, fluxes, CS%optics, &
             optics_nbands(CS%optics), h, tv, CS%aggregate_FW_forcing, CS%evap_CFL_limit, &
             CS%minimum_forcing_depth, cTKE, dSV_dT, dSV_dS, SkinBuoyFlux=SkinBuoyFlux, MLD_h=visc%h_ML_param)
+    call ML_budget_stage_end(CS%ML_budget, MLB_BFLUX, h, tv, G, GV)
 
     if (CS%debug) then
       call hchksum(ent_t, "after applyBoundaryFluxes ent_t", G%HI, haloshift=0, unscale=GV%H_to_MKS)
@@ -1522,6 +1532,7 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
                        CS%ePBL, stoch_CS, dSV_dT, dSV_dS, cTKE, SkinBuoyFlux, BBL_BuoyFlux, waves=waves)
 
     call energetic_PBL_get_MLD(CS%ePBL, BLD(:,:), G, US)
+    call ML_budget_set_H(CS%ML_budget, BLD, h, tv, G, GV)
     ! If visc%MLD or visc%h_ML exist, copy ePBL's BLD into them with appropriate conversions.
     if (associated(visc%h_ML)) call convert_MLD_to_ML_thickness(BLD, h, visc%h_ML, tv, G, GV)
     if (associated(visc%MLD)) visc%MLD(:,:) = BLD(:,:)
@@ -1593,6 +1604,7 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
     !  BOUND_SALINITY=False in MOM.F90.
     if (associated(tv%S) .and. associated(tv%salt_deficit)) &
       call adjust_salt(h, tv, G, GV, CS%diabatic_aux_CSp)
+    call ML_budget_stage_end(CS%ML_budget, MLB_OTHER, h, tv, G, GV)
 
     if (CS%diabatic_diff_tendency_diag) then
       do k=1,nz ; do j=js,je ; do i=is,ie
@@ -1622,6 +1634,7 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
     ! Changes T and S via the tridiagonal solver; no change to h
     call tracer_vertdiff_Eulerian(h, ent_t, dt, tv%T, G, GV)
     call tracer_vertdiff_Eulerian(h, ent_s, dt, tv%S, G, GV)
+    call ML_budget_stage_end(CS%ML_budget, MLB_VMIX, h, tv, G, GV)
 
     ! In ALE-mode, layer thicknesses do not change. Therefore, we can use h below
     if (CS%diabatic_diff_tendency_diag) then
@@ -1741,6 +1754,7 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
   if (CS%use_sponge .and. associated(CS%ALE_sponge_CSp)) then
     call cpu_clock_begin(id_clock_sponge)
     call apply_ALE_sponge(h, tv, dt, G, GV, US, CS%ALE_sponge_CSp, CS%Time)
+    call ML_budget_stage_end(CS%ML_budget, MLB_SPONGE, h, tv, G, GV)
     call cpu_clock_end(id_clock_sponge)
     if (CS%debug) then
       call MOM_state_chksum("apply_sponge ", u, v, h, G, GV, US, haloshift=0)
@@ -1753,6 +1767,7 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
     call MOM_mesg("Starting ODA_INCUPD ", 5)
     call cpu_clock_begin(id_clock_oda_incupd)
     call apply_oda_incupd(h, tv, u, v, dt, G, GV, US, CS%oda_incupd_CSp)
+    call ML_budget_stage_end(CS%ML_budget, MLB_OTHER, h, tv, G, GV)
     call cpu_clock_end(id_clock_oda_incupd)
     if (CS%debug) then
       call MOM_state_chksum("apply_oda_incupd ", u, v, h, G, GV, US, haloshift=0)
@@ -2787,7 +2802,8 @@ end subroutine layered_diabatic
 !> Returns pointers or values of members within the diabatic_CS type. For extensibility,
 !! each returned argument is an optional argument
 subroutine extract_diabatic_member(CS, opacity_CSp, optics_CSp, evap_CFL_limit, minimum_forcing_depth, &
-                                   KPP_CSp, energetic_PBL_CSp, diabatic_aux_CSp, diabatic_halo, use_KPP)
+                                   KPP_CSp, energetic_PBL_CSp, diabatic_aux_CSp, diabatic_halo, use_KPP, &
+                                   ML_budget_CSp)
   type(diabatic_CS), target, intent(in)      :: CS !< module control structure
   ! All output arguments are optional
   type(opacity_CS),  optional, pointer       :: opacity_CSp !< A pointer to be set to the opacity control structure
@@ -2803,6 +2819,9 @@ subroutine extract_diabatic_member(CS, opacity_CSp, optics_CSp, evap_CFL_limit, 
   integer,           optional, intent(  out) :: diabatic_halo !< The halo size where the diabatic algorithms
                                                             !! assume thermodynamics properties are valid.
   logical,           optional, intent(  out) :: use_KPP       !< If true, diabatic is using KPP vertical mixing
+  type(ML_tracer_budget_CS), optional, pointer :: ML_budget_CSp !< A pointer to be set to the mixed layer
+                                                            !! tracer budget control structure, which is
+                                                            !! unassociated if those diagnostics are not enabled
 
   ! Pointers to control structures
   if (present(opacity_CSp))       opacity_CSp => CS%opacity
@@ -2810,6 +2829,7 @@ subroutine extract_diabatic_member(CS, opacity_CSp, optics_CSp, evap_CFL_limit, 
   if (present(KPP_CSp))           KPP_CSp     => CS%KPP_CSp
   if (present(energetic_PBL_CSp) .and. CS%use_energetic_PBL) energetic_PBL_CSp => CS%ePBL
   if (present(diabatic_aux_CSp)) diabatic_aux_CSp => CS%diabatic_aux_CSp
+  if (present(ML_budget_CSp))    ML_budget_CSp => CS%ML_budget
 
   ! Constants within diabatic_CS
   if (present(evap_CFL_limit))        evap_CFL_limit = CS%evap_CFL_limit
@@ -3864,6 +3884,9 @@ subroutine diabatic_driver_init(Time, G, GV, US, param_file, useALEalgorithm, di
     endif
   endif
 
+  ! Initialize the mixed layer tracer budget diagnostics, if they are enabled.
+  call ML_tracer_budget_init(Time, G, GV, US, param_file, diag, CS%ML_budget)
+
   ! Initialize the diagnostic grid storage
   call diag_grid_storage_init(CS%diag_grids_prev, G, GV, diag)
 
@@ -3908,6 +3931,8 @@ subroutine diabatic_driver_end(CS)
   if (associated(CS%VBF)) then
     call KdWork_end(CS%VBF)
   endif
+
+  call ML_tracer_budget_end(CS%ML_budget)
 
   if (associated(CS%optics)) then
     call opacity_end(CS%opacity, CS%optics)
