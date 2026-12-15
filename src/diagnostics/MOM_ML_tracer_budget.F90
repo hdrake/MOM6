@@ -24,7 +24,7 @@ integer, parameter, public :: MLB_ADV      = 1  !< Dynamics plus tracer advectio
 integer, parameter, public :: MLB_HDIFF    = 2  !< Lateral tracer diffusion
 integer, parameter, public :: MLB_FRAZIL   = 3  !< Frazil ice formation (both calls)
 integer, parameter, public :: MLB_GEOTHERM = 4  !< Geothermal heating
-integer, parameter, public :: MLB_BFLUX    = 5  !< Surface boundary fluxes, including penetrating shortwave
+integer, parameter, public :: MLB_BFLUX    = 5  !< Surface boundary fluxes, other than penetrating shortwave
 integer, parameter, public :: MLB_VMIX     = 6  !< Vertical diffusion, including KPP nonlocal transport
 integer, parameter, public :: MLB_SPONGE   = 7  !< Sponges
 integer, parameter, public :: MLB_ALE_ADJ  = 8  !< Adjustments prior to ALE regridding
@@ -33,21 +33,22 @@ integer, parameter, public :: MLB_OTHER    = 10 !< Any other change, e.g. data a
 integer, parameter :: MLB_ENTRAIN_H   = 11 !< Change of the mixed layer depth H
 integer, parameter :: MLB_ENTRAIN_ETA = 12 !< Change of the mixed layer base height due to the free surface
 integer, parameter :: MLB_VADV        = 13 !< Lagrangian displacement of the mixed layer base
-integer, parameter :: NUM_STAGES      = 13 !< The number of distinct budget terms
+integer, parameter :: MLB_PEN_SW      = 14 !< Absorption of penetrating shortwave radiation
+integer, parameter :: NUM_STAGES      = 14 !< The number of distinct budget terms
 !>@}
 
 !> Short names of the budget terms, used in diagnostic names
 character(len=12), parameter :: stage_name(NUM_STAGES) = (/ &
     "adv         ", "hdiff       ", "frazil      ", "geotherm    ", "bflux       ", "vmix        ", &
     "sponge      ", "ale_adj     ", "remap       ", "other       ", "entrain_H   ", "entrain_eta ", &
-    "vadv        " /)
+    "vadv        ", "pen_sw      " /)
 !> Descriptions of the budget terms, used in diagnostic long names
 character(len=80), parameter :: stage_desc(NUM_STAGES) = (/ &
     "dynamics and tracer advection                                                   ", &
     "lateral tracer diffusion                                                        ", &
     "frazil formation                                                                ", &
     "geothermal heating                                                              ", &
-    "surface boundary fluxes, including penetrating shortwave                        ", &
+    "surface boundary fluxes, except the absorption of penetrating shortwave         ", &
     "vertical diffusion, including KPP nonlocal transport                            ", &
     "sponges                                                                         ", &
     "adjustments before ALE regridding                                               ", &
@@ -55,7 +56,8 @@ character(len=80), parameter :: stage_desc(NUM_STAGES) = (/ &
     "other unattributed changes                                                      ", &
     "entrainment due to changes in the mixed layer depth                             ", &
     "entrainment due to free surface height changes at fixed mixed layer depth       ", &
-    "Lagrangian vertical motion of the mixed layer base                              " /)
+    "Lagrangian vertical motion of the mixed layer base                              ", &
+    "absorption of penetrating shortwave radiation                                   " /)
 
 integer, parameter :: NUM_TR = 2 !< The number of tracers handled, currently temperature and salinity
 
@@ -210,7 +212,7 @@ end subroutine ML_budget_set_state
 !> Record the changes in the mixed-layer-averaged tracers since the end of the previous stage,
 !! attributing them to the stage that has just ended.  The mixed layer region is held fixed relative
 !! to the grid during the stage, and is then re-anchored to depth H below the new free surface.
-subroutine ML_budget_stage_end(CS, stage, h, tv, G, GV)
+subroutine ML_budget_stage_end(CS, stage, h, tv, G, GV, pen_SW_dT)
   type(ML_tracer_budget_CS), pointer    :: CS    !< The control structure for this module
   integer,                   intent(in) :: stage !< The stage that has just ended
   type(ocean_grid_type),     intent(in) :: G     !< The ocean's grid structure
@@ -218,8 +220,15 @@ subroutine ML_budget_stage_end(CS, stage, h, tv, G, GV)
   real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), &
                              intent(in) :: h     !< Layer thicknesses at the end of the stage [H ~> m]
   type(thermo_var_ptrs),     intent(in) :: tv    !< Thermodynamic variables at the end of the stage
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), &
+                   optional, intent(in) :: pen_SW_dT !< The part of the temperature change during this
+                                                 !! stage due to penetrating shortwave radiation [C ~> degC],
+                                                 !! which is recorded as a separate budget term
 
   ! Local variables
+  real :: wt_h(SZK_(GV)) ! The thickness of each layer at the end of the stage within the grid-following
+                   ! mixed layer region [H ~> m]
+  real :: dT_sw    ! The grid-following average temperature change due to penetrating shortwave [C ~> degC]
   real :: V_gf     ! The thickness of the grid-following mixed layer region at the end of the stage [H ~> m]
   real :: dh_tot   ! The change in total column thickness during the stage [H ~> m]
   real :: z_top    ! The thickness above the top of a layer in the reference state [H ~> m]
@@ -248,7 +257,8 @@ subroutine ML_budget_stage_end(CS, stage, h, tv, G, GV)
       else
         wt = 1.0
       endif
-      V_gf = V_gf + wt * h(i,j,k)
+      wt_h(k) = wt * h(i,j,k)
+      V_gf = V_gf + wt_h(k)
       z_top = z_top + CS%h_ref(i,j,k)
       dh_tot = dh_tot + (h(i,j,k) - CS%h_ref(i,j,k))
     enddo
@@ -264,6 +274,14 @@ subroutine ML_budget_stage_end(CS, stage, h, tv, G, GV)
         CH_new = column_mean(CS%H_ML(i,j), h(i,j,:), tv%S(i,j,:), nz)
       endif
       CS%acc(i,j,stage,m) = CS%acc(i,j,stage,m) + (CH_gf - CS%CH_ref(i,j,m))
+      if (present(pen_SW_dT) .and. (m == 1) .and. (V_gf > 0.0)) then
+        ! Move the part of the change due to penetrating shortwave into its own term.
+        dT_sw = 0.0
+        do k=1,nz ; dT_sw = dT_sw + wt_h(k) * pen_SW_dT(i,j,k) ; enddo
+        dT_sw = dT_sw / V_gf
+        CS%acc(i,j,stage,m) = CS%acc(i,j,stage,m) - dT_sw
+        CS%acc(i,j,MLB_PEN_SW,m) = CS%acc(i,j,MLB_PEN_SW,m) + dT_sw
+      endif
       CS%acc(i,j,MLB_VADV,m) = CS%acc(i,j,MLB_VADV,m) + (CH_old_base - CH_gf)
       CS%acc(i,j,MLB_ENTRAIN_ETA,m) = CS%acc(i,j,MLB_ENTRAIN_ETA,m) + (CH_new - CH_old_base)
       CS%CH_ref(i,j,m) = CH_new
