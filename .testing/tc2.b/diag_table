@@ -1,0 +1,55 @@
+"MOM test configuration 2.b: mixed layer tracer budgets"
+1 1 1 0 0 0
+"ml_budget", 1,"days",1,"days","time",
+
+# Mixed layer tracer budget fields:
+"ocean_model","ML_budget_H","ML_budget_H","ml_budget","all",.true.,"none",2
+"ocean_model","T_ML","T_ML","ml_budget","all",.true.,"none",2
+"ocean_model","T_ML_tend","T_ML_tend","ml_budget","all",.true.,"none",2
+"ocean_model","T_ML_tend_resid","T_ML_tend_resid","ml_budget","all",.true.,"none",2
+"ocean_model","T_ML_tend_adv","T_ML_tend_adv","ml_budget","all",.true.,"none",2
+"ocean_model","T_ML_tend_hdiff","T_ML_tend_hdiff","ml_budget","all",.true.,"none",2
+"ocean_model","T_ML_tend_frazil","T_ML_tend_frazil","ml_budget","all",.true.,"none",2
+"ocean_model","T_ML_tend_geotherm","T_ML_tend_geotherm","ml_budget","all",.true.,"none",2
+"ocean_model","T_ML_tend_bflux","T_ML_tend_bflux","ml_budget","all",.true.,"none",2
+"ocean_model","T_ML_tend_vmix","T_ML_tend_vmix","ml_budget","all",.true.,"none",2
+"ocean_model","T_ML_tend_column","T_ML_tend_column","ml_budget","all",.true.,"none",2
+"ocean_model","T_ML_tend_sponge","T_ML_tend_sponge","ml_budget","all",.true.,"none",2
+"ocean_model","T_ML_tend_ale_adj","T_ML_tend_ale_adj","ml_budget","all",.true.,"none",2
+"ocean_model","T_ML_tend_remap","T_ML_tend_remap","ml_budget","all",.true.,"none",2
+"ocean_model","T_ML_tend_other","T_ML_tend_other","ml_budget","all",.true.,"none",2
+"ocean_model","T_ML_tend_entrain_H","T_ML_tend_entrain_H","ml_budget","all",.true.,"none",2
+"ocean_model","T_ML_tend_vadv","T_ML_tend_vadv","ml_budget","all",.true.,"none",2
+"ocean_model","T_ML_tend_pen_sw","T_ML_tend_pen_sw","ml_budget","all",.true.,"none",2
+"ocean_model","S_ML","S_ML","ml_budget","all",.true.,"none",2
+"ocean_model","S_ML_tend","S_ML_tend","ml_budget","all",.true.,"none",2
+"ocean_model","S_ML_tend_resid","S_ML_tend_resid","ml_budget","all",.true.,"none",2
+"ocean_model","S_ML_tend_adv","S_ML_tend_adv","ml_budget","all",.true.,"none",2
+"ocean_model","S_ML_tend_hdiff","S_ML_tend_hdiff","ml_budget","all",.true.,"none",2
+"ocean_model","S_ML_tend_frazil","S_ML_tend_frazil","ml_budget","all",.true.,"none",2
+"ocean_model","S_ML_tend_geotherm","S_ML_tend_geotherm","ml_budget","all",.true.,"none",2
+"ocean_model","S_ML_tend_bflux","S_ML_tend_bflux","ml_budget","all",.true.,"none",2
+"ocean_model","S_ML_tend_vmix","S_ML_tend_vmix","ml_budget","all",.true.,"none",2
+"ocean_model","S_ML_tend_column","S_ML_tend_column","ml_budget","all",.true.,"none",2
+"ocean_model","S_ML_tend_sponge","S_ML_tend_sponge","ml_budget","all",.true.,"none",2
+"ocean_model","S_ML_tend_ale_adj","S_ML_tend_ale_adj","ml_budget","all",.true.,"none",2
+"ocean_model","S_ML_tend_remap","S_ML_tend_remap","ml_budget","all",.true.,"none",2
+"ocean_model","S_ML_tend_other","S_ML_tend_other","ml_budget","all",.true.,"none",2
+"ocean_model","S_ML_tend_entrain_H","S_ML_tend_entrain_H","ml_budget","all",.true.,"none",2
+"ocean_model","S_ML_tend_vadv","S_ML_tend_vadv","ml_budget","all",.true.,"none",2
+"ocean_model","age_ML","age_ML","ml_budget","all",.true.,"none",2
+"ocean_model","age_ML_tend","age_ML_tend","ml_budget","all",.true.,"none",2
+"ocean_model","age_ML_tend_resid","age_ML_tend_resid","ml_budget","all",.true.,"none",2
+"ocean_model","age_ML_tend_adv","age_ML_tend_adv","ml_budget","all",.true.,"none",2
+"ocean_model","age_ML_tend_hdiff","age_ML_tend_hdiff","ml_budget","all",.true.,"none",2
+"ocean_model","age_ML_tend_frazil","age_ML_tend_frazil","ml_budget","all",.true.,"none",2
+"ocean_model","age_ML_tend_geotherm","age_ML_tend_geotherm","ml_budget","all",.true.,"none",2
+"ocean_model","age_ML_tend_bflux","age_ML_tend_bflux","ml_budget","all",.true.,"none",2
+"ocean_model","age_ML_tend_vmix","age_ML_tend_vmix","ml_budget","all",.true.,"none",2
+"ocean_model","age_ML_tend_column","age_ML_tend_column","ml_budget","all",.true.,"none",2
+"ocean_model","age_ML_tend_sponge","age_ML_tend_sponge","ml_budget","all",.true.,"none",2
+"ocean_model","age_ML_tend_ale_adj","age_ML_tend_ale_adj","ml_budget","all",.true.,"none",2
+"ocean_model","age_ML_tend_remap","age_ML_tend_remap","ml_budget","all",.true.,"none",2
+"ocean_model","age_ML_tend_other","age_ML_tend_other","ml_budget","all",.true.,"none",2
+"ocean_model","age_ML_tend_entrain_H","age_ML_tend_entrain_H","ml_budget","all",.true.,"none",2
+"ocean_model","age_ML_tend_vadv","age_ML_tend_vadv","ml_budget","all",.true.,"none",2

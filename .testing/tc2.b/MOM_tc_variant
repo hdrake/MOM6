@@ -1,0 +1,4 @@
+#override BT_STRONG_DRAG = True
+#override RESCALE_STRONG_DRAG = True
+#override USE_LEGACY_DIABATIC_DRIVER = False
+ML_BUDGET_DIAGS = True
