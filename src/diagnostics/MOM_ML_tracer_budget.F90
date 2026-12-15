@@ -138,8 +138,7 @@ subroutine ML_tracer_budget_init(Time, G, GV, US, param_file, diag, CS)
   ! This include declares and sets the variable "version".
 # include "version_variable.h"
   character(len=40) :: mdl = "MOM_ML_tracer_budget" ! This module's name.
-  real :: dt, dt_therm, dt_tr_adv ! Time steps [T ~> s]
-  logical :: use_diags, restart_H, use_ePBL, use_ALE, diabatic_first, use_sppt, use_temperature
+  logical :: use_diags, restart_H, use_ePBL, use_ALE, use_sppt, use_temperature
 
   call log_version(param_file, mdl, version, &
       "Online diagnostics of the budgets of mixed-layer-averaged tracer concentrations, with the "//&
@@ -158,14 +157,7 @@ subroutine ML_tracer_budget_init(Time, G, GV, US, param_file, diag, CS)
   call get_param(param_file, mdl, "ENABLE_THERMODYNAMICS", use_temperature, default=.true., do_not_log=.true.)
   call get_param(param_file, mdl, "ENERGETICS_SFC_PBL", use_ePBL, default=.false., do_not_log=.true.)
   call get_param(param_file, mdl, "USE_REGRIDDING", use_ALE, default=.false., do_not_log=.true.)
-  call get_param(param_file, mdl, "DIABATIC_FIRST", diabatic_first, default=.false., do_not_log=.true.)
   call get_param(param_file, mdl, "DO_SPPT", use_sppt, default=.false., do_not_log=.true.)
-  call get_param(param_file, mdl, "DT", dt, units="s", scale=US%s_to_T, fail_if_missing=.true., &
-                 do_not_log=.true.)
-  call get_param(param_file, mdl, "DT_THERM", dt_therm, units="s", scale=US%s_to_T, default=US%T_to_s*dt, &
-                 do_not_log=.true.)
-  call get_param(param_file, mdl, "DT_TRACER_ADVECT", dt_tr_adv, units="s", scale=US%s_to_T, &
-                 default=US%T_to_s*dt_therm, do_not_log=.true.)
 
   if (.not.use_temperature) call MOM_error(FATAL, "ML_tracer_budget_init: "//&
       "ML_BUDGET_DIAGS requires ENABLE_THERMODYNAMICS = True.")
@@ -175,12 +167,8 @@ subroutine ML_tracer_budget_init(Time, G, GV, US, param_file, diag, CS)
       "ML_BUDGET_DIAGS requires ENERGETICS_SFC_PBL = True, which provides the mixed layer depth.")
   if (.not.use_ALE) call MOM_error(FATAL, "ML_tracer_budget_init: "//&
       "ML_BUDGET_DIAGS requires USE_REGRIDDING = True.")
-  if (diabatic_first) call MOM_error(FATAL, "ML_tracer_budget_init: "//&
-      "ML_BUDGET_DIAGS is only implemented with DIABATIC_FIRST = False.")
   if (use_sppt) call MOM_error(FATAL, "ML_tracer_budget_init: "//&
       "ML_BUDGET_DIAGS is incompatible with DO_SPPT = True.")
-  if (abs(dt_tr_adv - dt_therm) > 1.0e-6*dt_therm) call MOM_error(FATAL, "ML_tracer_budget_init: "//&
-      "ML_BUDGET_DIAGS requires DT_TRACER_ADVECT to equal DT_THERM.")
 
   if (.not.associated(CS)) then
     allocate(CS)
