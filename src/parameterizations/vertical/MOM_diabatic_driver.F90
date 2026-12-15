@@ -38,7 +38,7 @@ use MOM_energetic_PBL,       only : energetic_PBL_get_MLD
 use MOM_ML_tracer_budget,    only : ML_tracer_budget_CS, ML_tracer_budget_init, ML_tracer_budget_end
 use MOM_ML_tracer_budget,    only : register_ML_budget_restarts
 use MOM_ML_tracer_budget,    only : ML_budget_stage_end, ML_budget_set_H, MLB_FRAZIL, MLB_GEOTHERM
-use MOM_ML_tracer_budget,    only : MLB_BFLUX, MLB_VMIX, MLB_COLUMN, MLB_SPONGE, MLB_OTHER
+use MOM_ML_tracer_budget,    only : MLB_BFLUX, MLB_VMIX, MLB_COLUMN, MLB_SPONGE, MLB_OTHER, MLB_SPPT
 use MOM_entrain_diffusive,   only : entrainment_diffusive, entrain_diffusive_init
 use MOM_entrain_diffusive,   only : entrain_diffusive_CS
 use MOM_EOS,                 only : calculate_density, calculate_density_derivs, calculate_TFreeze
@@ -505,6 +505,7 @@ subroutine diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, &
     enddo
 
     deallocate(h_in, t_in, s_in)
+    call ML_budget_stage_end(CS%ML_budget, MLB_SPPT, h, G, GV)
   endif
 
   ! Diagnose mixed layer depths.

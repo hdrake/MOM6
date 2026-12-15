@@ -34,17 +34,19 @@ integer, parameter, public :: MLB_SPONGE   = 8  !< Sponges
 integer, parameter, public :: MLB_ALE_ADJ  = 9  !< Adjustments prior to ALE regridding
 integer, parameter, public :: MLB_REMAP    = 10 !< ALE regridding and remapping
 integer, parameter, public :: MLB_OTHER    = 11 !< Any other change, e.g. data assimilation increments
-integer, parameter :: MLB_ENTRAIN_H   = 12 !< Change of the mixed layer depth H
-integer, parameter :: MLB_VADV        = 13 !< Vertical motion of the grid relative to a mixed layer base that
+integer, parameter, public :: MLB_SPPT     = 12 !< Stochastically perturbed parameterization tendencies
+integer, parameter :: MLB_ENTRAIN_H   = 13 !< Change of the mixed layer depth H
+integer, parameter :: MLB_VADV        = 14 !< Vertical motion of the grid relative to a mixed layer base that
                                            !! stays at depth H below the moving free surface
-integer, parameter :: MLB_PEN_SW      = 14 !< Absorption of penetrating shortwave radiation
-integer, parameter :: NUM_STAGES      = 14 !< The number of distinct budget terms
+integer, parameter :: MLB_PEN_SW      = 15 !< Absorption of penetrating shortwave radiation
+integer, parameter :: NUM_STAGES      = 15 !< The number of distinct budget terms
 !>@}
 
 !> Short names of the budget terms, used in diagnostic names
 character(len=12), parameter :: stage_name(NUM_STAGES) = (/ &
     "adv         ", "hdiff       ", "frazil      ", "geotherm    ", "bflux       ", "vmix        ", &
-    "column      ", "sponge      ", "ale_adj     ", "remap       ", "other       ", "entrain_H   ", &
+    "column      ", "sponge      ", "ale_adj     ", "remap       ", "other       ", "sppt        ", &
+    "entrain_H   ", &
     "vadv        ", "pen_sw      " /)
 !> Descriptions of the budget terms, used in diagnostic long names
 character(len=80), parameter :: stage_desc(NUM_STAGES) = (/ &
@@ -59,6 +61,7 @@ character(len=80), parameter :: stage_desc(NUM_STAGES) = (/ &
     "adjustments before ALE regridding                                               ", &
     "ALE regridding and remapping, at a fixed mixed layer base                       ", &
     "other unattributed changes                                                      ", &
+    "stochastically perturbed parameterization tendencies (SPPT)                     ", &
     "entrainment due to changes in the mixed layer depth                             ", &
     "vertical advection through a mixed layer base that moves with the free surface  ", &
     "absorption of penetrating shortwave radiation                                   " /)
@@ -138,7 +141,7 @@ subroutine ML_tracer_budget_init(Time, G, GV, US, param_file, diag, CS)
   ! This include declares and sets the variable "version".
 # include "version_variable.h"
   character(len=40) :: mdl = "MOM_ML_tracer_budget" ! This module's name.
-  logical :: use_diags, restart_H, use_ePBL, use_ALE, use_sppt, use_temperature
+  logical :: use_diags, restart_H, use_ePBL, use_ALE, use_temperature
 
   call log_version(param_file, mdl, version, &
       "Online diagnostics of the budgets of mixed-layer-averaged tracer concentrations, with the "//&
@@ -157,7 +160,6 @@ subroutine ML_tracer_budget_init(Time, G, GV, US, param_file, diag, CS)
   call get_param(param_file, mdl, "ENABLE_THERMODYNAMICS", use_temperature, default=.true., do_not_log=.true.)
   call get_param(param_file, mdl, "ENERGETICS_SFC_PBL", use_ePBL, default=.false., do_not_log=.true.)
   call get_param(param_file, mdl, "USE_REGRIDDING", use_ALE, default=.false., do_not_log=.true.)
-  call get_param(param_file, mdl, "DO_SPPT", use_sppt, default=.false., do_not_log=.true.)
 
   if (.not.use_temperature) call MOM_error(FATAL, "ML_tracer_budget_init: "//&
       "ML_BUDGET_DIAGS requires ENABLE_THERMODYNAMICS = True.")
@@ -167,8 +169,6 @@ subroutine ML_tracer_budget_init(Time, G, GV, US, param_file, diag, CS)
       "ML_BUDGET_DIAGS requires ENERGETICS_SFC_PBL = True, which provides the mixed layer depth.")
   if (.not.use_ALE) call MOM_error(FATAL, "ML_tracer_budget_init: "//&
       "ML_BUDGET_DIAGS requires USE_REGRIDDING = True.")
-  if (use_sppt) call MOM_error(FATAL, "ML_tracer_budget_init: "//&
-      "ML_BUDGET_DIAGS is incompatible with DO_SPPT = True.")
 
   if (.not.associated(CS)) then
     allocate(CS)
@@ -296,7 +296,7 @@ subroutine ML_budget_stage_end(CS, stage, h, G, GV, h_passive, pen_SW_dT)
                                                  !! which is recorded as a separate budget term
 
   if (.not.associated(CS)) return
-  if ((stage < 1) .or. (stage > MLB_OTHER)) call MOM_error(FATAL, &
+  if ((stage < 1) .or. (stage > MLB_SPPT)) call MOM_error(FATAL, &
       "ML_budget_stage_end: invalid stage identifier.")
   if (.not.CS%initialized) then
     call ML_budget_set_state(CS, h, G, GV) ; return
