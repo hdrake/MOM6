@@ -1,0 +1,409 @@
+!> Online diagnostics of the budget for mixed-layer-averaged tracer concentrations.
+module MOM_ML_tracer_budget
+
+! This file is part of MOM6. See LICENSE.md for the license.
+
+use MOM_diag_mediator,   only : post_data, register_diag_field, diag_ctrl, time_type
+use MOM_error_handler,   only : MOM_error, FATAL
+use MOM_file_parser,     only : get_param, log_version, param_file_type
+use MOM_grid,            only : ocean_grid_type
+use MOM_unit_scaling,    only : unit_scale_type
+use MOM_variables,       only : thermo_var_ptrs
+use MOM_verticalGrid,    only : verticalGrid_type
+
+implicit none ; private
+
+#include <MOM_memory.h>
+
+public ML_tracer_budget_init, ML_tracer_budget_end, ML_budget_set_state
+public ML_budget_stage_end, ML_budget_set_H, ML_budget_post
+
+!>@{ Identifiers of the stages of a thermodynamic time step at whose end the change in the
+!! mixed-layer-averaged tracer concentrations is evaluated.
+integer, parameter, public :: MLB_ADV      = 1  !< Dynamics plus tracer advection
+integer, parameter, public :: MLB_HDIFF    = 2  !< Lateral tracer diffusion
+integer, parameter, public :: MLB_FRAZIL   = 3  !< Frazil ice formation (both calls)
+integer, parameter, public :: MLB_GEOTHERM = 4  !< Geothermal heating
+integer, parameter, public :: MLB_BFLUX    = 5  !< Surface boundary fluxes, including penetrating shortwave
+integer, parameter, public :: MLB_VMIX     = 6  !< Vertical diffusion, including KPP nonlocal transport
+integer, parameter, public :: MLB_SPONGE   = 7  !< Sponges
+integer, parameter, public :: MLB_ALE_ADJ  = 8  !< Adjustments prior to ALE regridding
+integer, parameter, public :: MLB_REMAP    = 9  !< ALE regridding and remapping
+integer, parameter, public :: MLB_OTHER    = 10 !< Any other change, e.g. data assimilation increments
+integer, parameter :: MLB_ENTRAIN_H   = 11 !< Change of the mixed layer depth H
+integer, parameter :: MLB_ENTRAIN_ETA = 12 !< Change of the mixed layer base height due to the free surface
+integer, parameter :: MLB_VADV        = 13 !< Lagrangian displacement of the mixed layer base
+integer, parameter :: NUM_STAGES      = 13 !< The number of distinct budget terms
+!>@}
+
+!> Short names of the budget terms, used in diagnostic names
+character(len=12), parameter :: stage_name(NUM_STAGES) = (/ &
+    "adv         ", "hdiff       ", "frazil      ", "geotherm    ", "bflux       ", "vmix        ", &
+    "sponge      ", "ale_adj     ", "remap       ", "other       ", "entrain_H   ", "entrain_eta ", &
+    "vadv        " /)
+!> Descriptions of the budget terms, used in diagnostic long names
+character(len=80), parameter :: stage_desc(NUM_STAGES) = (/ &
+    "dynamics and tracer advection                                                   ", &
+    "lateral tracer diffusion                                                        ", &
+    "frazil formation                                                                ", &
+    "geothermal heating                                                              ", &
+    "surface boundary fluxes, including penetrating shortwave                        ", &
+    "vertical diffusion, including KPP nonlocal transport                            ", &
+    "sponges                                                                         ", &
+    "adjustments before ALE regridding                                               ", &
+    "ALE regridding and remapping, at a fixed mixed layer base                       ", &
+    "other unattributed changes                                                      ", &
+    "entrainment due to changes in the mixed layer depth                             ", &
+    "entrainment due to free surface height changes at fixed mixed layer depth       ", &
+    "Lagrangian vertical motion of the mixed layer base                              " /)
+
+integer, parameter :: NUM_TR = 2 !< The number of tracers handled, currently temperature and salinity
+
+!> The control structure for the mixed layer tracer budget diagnostics
+type, public :: ML_tracer_budget_CS ; private
+  logical :: initialized = .false. !< True once the reference state has been set
+  real, allocatable :: h_ref(:,:,:) !< The layer thicknesses at the end of the latest stage [H ~> m]
+  real, allocatable :: H_ML(:,:)    !< The mixed layer thickness currently in use [H ~> m]
+  real, allocatable :: CH_ref(:,:,:) !< The mixed-layer-averaged tracers at the end of the latest
+                                    !! stage, in the tracers' internal units [CU ~> conc]
+  real, allocatable :: CH_post(:,:,:) !< The mixed-layer-averaged tracers at the time of the
+                                    !! latest posting of diagnostics [CU ~> conc]
+  real, allocatable :: acc(:,:,:,:) !< Changes in the mixed-layer-averaged tracers accumulated by
+                                    !! budget term since the latest posting [CU ~> conc]
+  integer :: id_H = -1              !< Diagnostic ID for the mixed layer depth
+  integer :: id_CH(NUM_TR) = -1     !< Diagnostic IDs for the mixed-layer-averaged tracers
+  integer :: id_tend(NUM_TR) = -1   !< Diagnostic IDs for the total tendencies
+  integer :: id_resid(NUM_TR) = -1  !< Diagnostic IDs for the budget closure residuals
+  integer :: id_term(NUM_STAGES,NUM_TR) = -1 !< Diagnostic IDs for the individual budget terms
+  type(diag_ctrl), pointer :: diag => NULL() !< A structure that regulates diagnostic output
+end type ML_tracer_budget_CS
+
+contains
+
+!> Initialize the mixed layer tracer budget diagnostics.  CS is only allocated if they are enabled.
+subroutine ML_tracer_budget_init(Time, G, GV, US, param_file, diag, CS)
+  type(time_type), target,    intent(in)    :: Time       !< The current model time
+  type(ocean_grid_type),      intent(in)    :: G          !< The ocean's grid structure
+  type(verticalGrid_type),    intent(in)    :: GV         !< The ocean's vertical grid structure
+  type(unit_scale_type),      intent(in)    :: US         !< A dimensional unit scaling type
+  type(param_file_type),      intent(in)    :: param_file !< A structure to parse for run-time parameters
+  type(diag_ctrl), target,    intent(inout) :: diag       !< Regulates diagnostic output
+  type(ML_tracer_budget_CS),  pointer       :: CS         !< The control structure for this module
+
+  ! This include declares and sets the variable "version".
+# include "version_variable.h"
+  character(len=40) :: mdl = "MOM_ML_tracer_budget" ! This module's name.
+  character(len=8)  :: tr_name(NUM_TR)  ! Short names of the tracers
+  character(len=24) :: tr_lname(NUM_TR) ! Long names of the tracers
+  character(len=8)  :: tr_units(NUM_TR) ! Units of the tracers
+  real :: conc_conv(NUM_TR)  ! Conversion factors from the tracers' internal units to their
+                             ! output units [conc CU-1 ~> 1]
+  real :: dt, dt_therm, dt_tr_adv ! Time steps [T ~> s]
+  logical :: use_diags, use_ePBL, use_legacy, use_ALE, diabatic_first, use_sppt, use_temperature
+  integer :: m, s
+
+  if (associated(CS)) call MOM_error(FATAL, &
+      "ML_tracer_budget_init called with an associated control structure.")
+
+  call log_version(param_file, mdl, version, &
+      "Online diagnostics of the budget of mixed-layer-averaged tracer concentrations, with the "//&
+      "mixed layer depth taken from the energetic PBL scheme. The budget is evaluated by "//&
+      "differencing the mixed-layer average at the end of each stage of the time step.")
+  call get_param(param_file, mdl, "ML_BUDGET_DIAGS", use_diags, &
+      "If true, enable the diagnostics of the budget of mixed-layer-averaged temperature and "//&
+      "salinity, with the mixed layer depth given by the energetic PBL scheme.", default=.false.)
+  if (.not.use_diags) return
+
+  ! Check that the model configuration is one for which the stages of the budget are complete.
+  call get_param(param_file, mdl, "ENABLE_THERMODYNAMICS", use_temperature, default=.true., do_not_log=.true.)
+  call get_param(param_file, mdl, "ENERGETICS_SFC_PBL", use_ePBL, default=.false., do_not_log=.true.)
+  call get_param(param_file, mdl, "USE_LEGACY_DIABATIC_DRIVER", use_legacy, default=.false., do_not_log=.true.)
+  call get_param(param_file, mdl, "USE_REGRIDDING", use_ALE, default=.false., do_not_log=.true.)
+  call get_param(param_file, mdl, "DIABATIC_FIRST", diabatic_first, default=.false., do_not_log=.true.)
+  call get_param(param_file, mdl, "DO_SPPT", use_sppt, default=.false., do_not_log=.true.)
+  call get_param(param_file, mdl, "DT", dt, units="s", scale=US%s_to_T, fail_if_missing=.true., &
+                 do_not_log=.true.)
+  call get_param(param_file, mdl, "DT_THERM", dt_therm, units="s", scale=US%s_to_T, default=US%T_to_s*dt, &
+                 do_not_log=.true.)
+  call get_param(param_file, mdl, "DT_TRACER_ADVECT", dt_tr_adv, units="s", scale=US%s_to_T, &
+                 default=US%T_to_s*dt_therm, do_not_log=.true.)
+
+  if (.not.use_temperature) call MOM_error(FATAL, "ML_tracer_budget_init: "//&
+      "ML_BUDGET_DIAGS requires ENABLE_THERMODYNAMICS = True.")
+  if (.not.GV%Boussinesq) call MOM_error(FATAL, "ML_tracer_budget_init: "//&
+      "ML_BUDGET_DIAGS is only implemented for Boussinesq configurations.")
+  if (.not.use_ePBL) call MOM_error(FATAL, "ML_tracer_budget_init: "//&
+      "ML_BUDGET_DIAGS requires ENERGETICS_SFC_PBL = True, which provides the mixed layer depth.")
+  if (.not.use_ALE) call MOM_error(FATAL, "ML_tracer_budget_init: "//&
+      "ML_BUDGET_DIAGS requires USE_REGRIDDING = True.")
+  if (use_legacy) call MOM_error(FATAL, "ML_tracer_budget_init: "//&
+      "ML_BUDGET_DIAGS is only implemented with USE_LEGACY_DIABATIC_DRIVER = False.")
+  if (diabatic_first) call MOM_error(FATAL, "ML_tracer_budget_init: "//&
+      "ML_BUDGET_DIAGS is only implemented with DIABATIC_FIRST = False.")
+  if (use_sppt) call MOM_error(FATAL, "ML_tracer_budget_init: "//&
+      "ML_BUDGET_DIAGS is incompatible with DO_SPPT = True.")
+  if (abs(dt_tr_adv - dt_therm) > 1.0e-6*dt_therm) call MOM_error(FATAL, "ML_tracer_budget_init: "//&
+      "ML_BUDGET_DIAGS requires DT_TRACER_ADVECT to equal DT_THERM.")
+
+  allocate(CS)
+  CS%diag => diag
+  allocate(CS%h_ref(SZI_(G),SZJ_(G),SZK_(GV)), source=0.0)
+  allocate(CS%H_ML(SZI_(G),SZJ_(G)), source=0.0)
+  allocate(CS%CH_ref(SZI_(G),SZJ_(G),NUM_TR), source=0.0)
+  allocate(CS%CH_post(SZI_(G),SZJ_(G),NUM_TR), source=0.0)
+  allocate(CS%acc(SZI_(G),SZJ_(G),NUM_STAGES,NUM_TR), source=0.0)
+
+  tr_name(1) = "T" ; tr_lname(1) = "temperature" ; tr_units(1) = "degC" ; conc_conv(1) = US%C_to_degC
+  tr_name(2) = "S" ; tr_lname(2) = "salinity"    ; tr_units(2) = "ppt"  ; conc_conv(2) = US%S_to_ppt
+
+  CS%id_H = register_diag_field('ocean_model', 'ML_budget_H', diag%axesT1, Time, &
+      'Mixed layer depth used in the mixed layer tracer budgets', 'm', conversion=GV%H_to_m)
+  do m=1,NUM_TR
+    CS%id_CH(m) = register_diag_field('ocean_model', trim(tr_name(m))//'_ML', diag%axesT1, Time, &
+        'Mixed-layer-averaged '//trim(tr_lname(m)), trim(tr_units(m)), conversion=conc_conv(m))
+    CS%id_tend(m) = register_diag_field('ocean_model', trim(tr_name(m))//'_ML_tend', diag%axesT1, Time, &
+        'Tendency of mixed-layer-averaged '//trim(tr_lname(m)), &
+        trim(tr_units(m))//' s-1', conversion=conc_conv(m)*US%s_to_T)
+    CS%id_resid(m) = register_diag_field('ocean_model', trim(tr_name(m))//'_ML_tend_resid', diag%axesT1, Time, &
+        'Residual of the budget of mixed-layer-averaged '//trim(tr_lname(m)), &
+        trim(tr_units(m))//' s-1', conversion=conc_conv(m)*US%s_to_T)
+    do s=1,NUM_STAGES
+      CS%id_term(s,m) = register_diag_field('ocean_model', &
+          trim(tr_name(m))//'_ML_tend_'//trim(stage_name(s)), diag%axesT1, Time, &
+          'Tendency of mixed-layer-averaged '//trim(tr_lname(m))//' due to '//trim(stage_desc(s)), &
+          trim(tr_units(m))//' s-1', conversion=conc_conv(m)*US%s_to_T)
+    enddo
+  enddo
+
+end subroutine ML_tracer_budget_init
+
+!> Set the reference state for the budget from the current model state, e.g. at initialization.
+subroutine ML_budget_set_state(CS, h, tv, G, GV)
+  type(ML_tracer_budget_CS), pointer    :: CS !< The control structure for this module
+  type(ocean_grid_type),     intent(in) :: G  !< The ocean's grid structure
+  type(verticalGrid_type),   intent(in) :: GV !< The ocean's vertical grid structure
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), &
+                             intent(in) :: h  !< Layer thicknesses [H ~> m]
+  type(thermo_var_ptrs),     intent(in) :: tv !< Thermodynamic variables
+
+  integer :: i, j, k, m, nz
+
+  if (.not.associated(CS)) return
+  nz = GV%ke
+
+  do k=1,nz ; do j=G%jsc,G%jec ; do i=G%isc,G%iec
+    CS%h_ref(i,j,k) = h(i,j,k)
+  enddo ; enddo ; enddo
+  do m=1,NUM_TR ; do j=G%jsc,G%jec ; do i=G%isc,G%iec
+    if (m == 1) then
+      CS%CH_ref(i,j,m) = column_mean(CS%H_ML(i,j), h(i,j,:), tv%T(i,j,:), nz)
+    else
+      CS%CH_ref(i,j,m) = column_mean(CS%H_ML(i,j), h(i,j,:), tv%S(i,j,:), nz)
+    endif
+    CS%CH_post(i,j,m) = CS%CH_ref(i,j,m)
+  enddo ; enddo ; enddo
+  CS%acc(:,:,:,:) = 0.0
+  CS%initialized = .true.
+
+end subroutine ML_budget_set_state
+
+!> Record the changes in the mixed-layer-averaged tracers since the end of the previous stage,
+!! attributing them to the stage that has just ended.  The mixed layer region is held fixed relative
+!! to the grid during the stage, and is then re-anchored to depth H below the new free surface.
+subroutine ML_budget_stage_end(CS, stage, h, tv, G, GV)
+  type(ML_tracer_budget_CS), pointer    :: CS    !< The control structure for this module
+  integer,                   intent(in) :: stage !< The stage that has just ended
+  type(ocean_grid_type),     intent(in) :: G     !< The ocean's grid structure
+  type(verticalGrid_type),   intent(in) :: GV    !< The ocean's vertical grid structure
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), &
+                             intent(in) :: h     !< Layer thicknesses at the end of the stage [H ~> m]
+  type(thermo_var_ptrs),     intent(in) :: tv    !< Thermodynamic variables at the end of the stage
+
+  ! Local variables
+  real :: V_gf     ! The thickness of the grid-following mixed layer region at the end of the stage [H ~> m]
+  real :: dh_tot   ! The change in total column thickness during the stage [H ~> m]
+  real :: z_top    ! The thickness above the top of a layer in the reference state [H ~> m]
+  real :: wt       ! The fraction of a layer within the mixed layer in the reference state [nondim]
+  real :: CH_gf    ! The tracer average over the grid-following region [CU ~> conc]
+  real :: CH_old_base ! The tracer average down to the previous physical depth of the base [CU ~> conc]
+  real :: CH_new   ! The tracer average down to depth H below the new surface [CU ~> conc]
+  integer :: i, j, k, m, nz
+
+  if (.not.associated(CS)) return
+  if ((stage < 1) .or. (stage > MLB_OTHER)) call MOM_error(FATAL, &
+      "ML_budget_stage_end: invalid stage identifier.")
+  if (.not.CS%initialized) then
+    call ML_budget_set_state(CS, h, tv, G, GV) ; return
+  endif
+  nz = GV%ke
+
+  do j=G%jsc,G%jec ; do i=G%isc,G%iec ; if (G%mask2dT(i,j) > 0.0) then
+    ! Find the thickness at the end of the stage of the region that followed the grid.
+    V_gf = 0.0 ; z_top = 0.0 ; dh_tot = 0.0
+    do k=1,nz
+      if (z_top >= CS%H_ML(i,j)) then
+        wt = 0.0
+      elseif (CS%h_ref(i,j,k) > CS%H_ML(i,j) - z_top) then
+        wt = (CS%H_ML(i,j) - z_top) / CS%h_ref(i,j,k)
+      else
+        wt = 1.0
+      endif
+      V_gf = V_gf + wt * h(i,j,k)
+      z_top = z_top + CS%h_ref(i,j,k)
+      dh_tot = dh_tot + (h(i,j,k) - CS%h_ref(i,j,k))
+    enddo
+
+    do m=1,NUM_TR
+      if (m == 1) then
+        CH_gf = column_mean(V_gf, h(i,j,:), tv%T(i,j,:), nz)
+        CH_old_base = column_mean(max(CS%H_ML(i,j) + dh_tot, 0.0), h(i,j,:), tv%T(i,j,:), nz)
+        CH_new = column_mean(CS%H_ML(i,j), h(i,j,:), tv%T(i,j,:), nz)
+      else
+        CH_gf = column_mean(V_gf, h(i,j,:), tv%S(i,j,:), nz)
+        CH_old_base = column_mean(max(CS%H_ML(i,j) + dh_tot, 0.0), h(i,j,:), tv%S(i,j,:), nz)
+        CH_new = column_mean(CS%H_ML(i,j), h(i,j,:), tv%S(i,j,:), nz)
+      endif
+      CS%acc(i,j,stage,m) = CS%acc(i,j,stage,m) + (CH_gf - CS%CH_ref(i,j,m))
+      CS%acc(i,j,MLB_VADV,m) = CS%acc(i,j,MLB_VADV,m) + (CH_old_base - CH_gf)
+      CS%acc(i,j,MLB_ENTRAIN_ETA,m) = CS%acc(i,j,MLB_ENTRAIN_ETA,m) + (CH_new - CH_old_base)
+      CS%CH_ref(i,j,m) = CH_new
+    enddo
+    do k=1,nz ; CS%h_ref(i,j,k) = h(i,j,k) ; enddo
+  endif ; enddo ; enddo
+
+end subroutine ML_budget_stage_end
+
+!> Update the mixed layer depth used by the budget, attributing the resulting change in the
+!! mixed-layer-averaged tracers to entrainment.  This should be called immediately after the
+!! energetic PBL scheme has determined the new mixed layer depth.
+subroutine ML_budget_set_H(CS, BLD, h, tv, G, GV)
+  type(ML_tracer_budget_CS), pointer    :: CS  !< The control structure for this module
+  type(ocean_grid_type),     intent(in) :: G   !< The ocean's grid structure
+  type(verticalGrid_type),   intent(in) :: GV  !< The ocean's vertical grid structure
+  real, dimension(SZI_(G),SZJ_(G)), &
+                             intent(in) :: BLD !< The new mixed layer depth [Z ~> m]
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), &
+                             intent(in) :: h   !< Layer thicknesses [H ~> m]
+  type(thermo_var_ptrs),     intent(in) :: tv  !< Thermodynamic variables
+
+  ! Local variables
+  real :: CH_new   ! The tracer average with the new mixed layer depth [CU ~> conc]
+  integer :: i, j, m, nz
+
+  if (.not.associated(CS)) return
+  ! Any changes since the end of the previous stage are recorded as unattributed.
+  call ML_budget_stage_end(CS, MLB_OTHER, h, tv, G, GV)
+  nz = GV%ke
+
+  do j=G%jsc,G%jec ; do i=G%isc,G%iec ; if (G%mask2dT(i,j) > 0.0) then
+    CS%H_ML(i,j) = max(GV%Z_to_H * BLD(i,j), 0.0)
+    do m=1,NUM_TR
+      if (m == 1) then
+        CH_new = column_mean(CS%H_ML(i,j), h(i,j,:), tv%T(i,j,:), nz)
+      else
+        CH_new = column_mean(CS%H_ML(i,j), h(i,j,:), tv%S(i,j,:), nz)
+      endif
+      CS%acc(i,j,MLB_ENTRAIN_H,m) = CS%acc(i,j,MLB_ENTRAIN_H,m) + (CH_new - CS%CH_ref(i,j,m))
+      CS%CH_ref(i,j,m) = CH_new
+    enddo
+  endif ; enddo ; enddo
+
+end subroutine ML_budget_set_H
+
+!> Post the mixed layer tracer budget diagnostics, as averages over the interval dt since the
+!! previous posting.  This should be called where the model state is synchronized, within an
+!! averaging window of length dt.
+subroutine ML_budget_post(CS, h, tv, dt, G, GV)
+  type(ML_tracer_budget_CS), pointer    :: CS !< The control structure for this module
+  type(ocean_grid_type),     intent(in) :: G  !< The ocean's grid structure
+  type(verticalGrid_type),   intent(in) :: GV !< The ocean's vertical grid structure
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), &
+                             intent(in) :: h  !< Layer thicknesses [H ~> m]
+  type(thermo_var_ptrs),     intent(in) :: tv !< Thermodynamic variables
+  real,                      intent(in) :: dt !< The interval since the previous posting [T ~> s]
+
+  ! Local variables
+  real :: tend(SZI_(G),SZJ_(G))  ! A tendency of a mixed-layer-averaged tracer [CU T-1 ~> conc s-1]
+  real :: resid(SZI_(G),SZJ_(G)) ! The budget residual [CU T-1 ~> conc s-1]
+  real :: I_dt   ! The inverse of the averaging interval [T-1 ~> s-1]
+  integer :: i, j, m, s
+
+  if (.not.associated(CS)) return
+  ! Any changes since the end of the previous stage are recorded as unattributed.
+  call ML_budget_stage_end(CS, MLB_OTHER, h, tv, G, GV)
+
+  I_dt = 0.0 ; if (dt > 0.0) I_dt = 1.0 / dt
+
+  if (CS%id_H > 0) call post_data(CS%id_H, CS%H_ML, CS%diag)
+  do m=1,NUM_TR
+    if (CS%id_CH(m) > 0) call post_data(CS%id_CH(m), CS%CH_ref(:,:,m), CS%diag)
+    tend(:,:) = 0.0 ; resid(:,:) = 0.0
+    do j=G%jsc,G%jec ; do i=G%isc,G%iec
+      tend(i,j) = (CS%CH_ref(i,j,m) - CS%CH_post(i,j,m)) * I_dt
+      resid(i,j) = CS%CH_ref(i,j,m) - CS%CH_post(i,j,m)
+    enddo ; enddo
+    do s=1,NUM_STAGES ; do j=G%jsc,G%jec ; do i=G%isc,G%iec
+      resid(i,j) = resid(i,j) - CS%acc(i,j,s,m)
+    enddo ; enddo ; enddo
+    do j=G%jsc,G%jec ; do i=G%isc,G%iec
+      resid(i,j) = resid(i,j) * I_dt
+    enddo ; enddo
+    if (CS%id_tend(m) > 0) call post_data(CS%id_tend(m), tend, CS%diag)
+    if (CS%id_resid(m) > 0) call post_data(CS%id_resid(m), resid, CS%diag)
+    do s=1,NUM_STAGES
+      if (CS%id_term(s,m) > 0) then
+        do j=G%jsc,G%jec ; do i=G%isc,G%iec
+          tend(i,j) = CS%acc(i,j,s,m) * I_dt
+        enddo ; enddo
+        call post_data(CS%id_term(s,m), tend, CS%diag)
+      endif
+    enddo
+    do j=G%jsc,G%jec ; do i=G%isc,G%iec
+      CS%CH_post(i,j,m) = CS%CH_ref(i,j,m)
+    enddo ; enddo
+  enddo
+  CS%acc(:,:,:,:) = 0.0
+
+end subroutine ML_budget_post
+
+!> Deallocate the memory used by the mixed layer tracer budget diagnostics.
+subroutine ML_tracer_budget_end(CS)
+  type(ML_tracer_budget_CS), pointer :: CS !< The control structure for this module
+
+  if (.not.associated(CS)) return
+  deallocate(CS%h_ref, CS%H_ML, CS%CH_ref, CS%CH_post, CS%acc)
+  deallocate(CS)
+end subroutine ML_tracer_budget_end
+
+!> Return the average of a tracer over the top D of a column, treating each layer as uniform.  If the
+!! column is thinner than D the column average is returned, and if D is zero the top-layer value is.
+function column_mean(D, h, C, nz) result(C_avg)
+  real,    intent(in) :: D      !< The thickness over which to average [H ~> m]
+  integer, intent(in) :: nz     !< The number of layers
+  real,    intent(in) :: h(nz)  !< Layer thicknesses [H ~> m]
+  real,    intent(in) :: C(nz)  !< Tracer concentrations [CU ~> conc]
+  real                :: C_avg  !< The average tracer concentration [CU ~> conc]
+
+  ! Local variables
+  real :: z_top    ! The thickness above the top of a layer [H ~> m]
+  real :: dh       ! The thickness of a layer within the averaging depth [H ~> m]
+  real :: tr_sum   ! The thickness-weighted tracer sum [CU H ~> conc m]
+  real :: h_sum    ! The thickness over which the sum is taken [H ~> m]
+  integer :: k
+
+  z_top = 0.0 ; tr_sum = 0.0 ; h_sum = 0.0
+  do k=1,nz
+    if (z_top >= D) exit
+    dh = min(h(k), D - z_top)
+    tr_sum = tr_sum + dh * C(k)
+    h_sum = h_sum + dh
+    z_top = z_top + h(k)
+  enddo
+  if (h_sum > 0.0) then
+    C_avg = tr_sum / h_sum
+  else
+    C_avg = C(1)
+  endif
+end function column_mean
+
+end module MOM_ML_tracer_budget
