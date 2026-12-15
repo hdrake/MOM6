@@ -139,7 +139,7 @@ subroutine ML_tracer_budget_init(Time, G, GV, US, param_file, diag, CS)
 # include "version_variable.h"
   character(len=40) :: mdl = "MOM_ML_tracer_budget" ! This module's name.
   real :: dt, dt_therm, dt_tr_adv ! Time steps [T ~> s]
-  logical :: use_diags, restart_H, use_ePBL, use_legacy, use_ALE, diabatic_first, use_sppt, use_temperature
+  logical :: use_diags, restart_H, use_ePBL, use_ALE, diabatic_first, use_sppt, use_temperature
 
   call log_version(param_file, mdl, version, &
       "Online diagnostics of the budgets of mixed-layer-averaged tracer concentrations, with the "//&
@@ -157,7 +157,6 @@ subroutine ML_tracer_budget_init(Time, G, GV, US, param_file, diag, CS)
   ! Check that the model configuration is one for which the stages of the budget are complete.
   call get_param(param_file, mdl, "ENABLE_THERMODYNAMICS", use_temperature, default=.true., do_not_log=.true.)
   call get_param(param_file, mdl, "ENERGETICS_SFC_PBL", use_ePBL, default=.false., do_not_log=.true.)
-  call get_param(param_file, mdl, "USE_LEGACY_DIABATIC_DRIVER", use_legacy, default=.false., do_not_log=.true.)
   call get_param(param_file, mdl, "USE_REGRIDDING", use_ALE, default=.false., do_not_log=.true.)
   call get_param(param_file, mdl, "DIABATIC_FIRST", diabatic_first, default=.false., do_not_log=.true.)
   call get_param(param_file, mdl, "DO_SPPT", use_sppt, default=.false., do_not_log=.true.)
@@ -176,8 +175,6 @@ subroutine ML_tracer_budget_init(Time, G, GV, US, param_file, diag, CS)
       "ML_BUDGET_DIAGS requires ENERGETICS_SFC_PBL = True, which provides the mixed layer depth.")
   if (.not.use_ALE) call MOM_error(FATAL, "ML_tracer_budget_init: "//&
       "ML_BUDGET_DIAGS requires USE_REGRIDDING = True.")
-  if (use_legacy) call MOM_error(FATAL, "ML_tracer_budget_init: "//&
-      "ML_BUDGET_DIAGS is only implemented with USE_LEGACY_DIABATIC_DRIVER = False.")
   if (diabatic_first) call MOM_error(FATAL, "ML_tracer_budget_init: "//&
       "ML_BUDGET_DIAGS is only implemented with DIABATIC_FIRST = False.")
   if (use_sppt) call MOM_error(FATAL, "ML_tracer_budget_init: "//&
