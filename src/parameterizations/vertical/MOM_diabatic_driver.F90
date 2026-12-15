@@ -1235,6 +1235,8 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
   type(Wave_parameters_CS),                   pointer       :: Waves    !< Surface gravity waves
 
   ! local variables
+  real, allocatable, dimension(:,:,:) :: pen_SW_dT ! The temperature change due to penetrating shortwave
+                                                   ! radiation, for the mixed layer budget [C ~> degC]
   real, dimension(SZI_(G),SZJ_(G),SZK_(GV)) :: &
     h_orig, &    ! Initial layer thicknesses [H ~> m or kg m-2]
     dz,     &    ! The vertical distance between interfaces around a layer [Z ~> m]
@@ -1511,10 +1513,20 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
   if (CS%use_energetic_PBL) then
 
     skinbuoyflux(:,:) = 0.0
-    call applyBoundaryFluxesInOut(CS%diabatic_aux_CSp, G, GV, US, dt, fluxes, CS%optics, &
-            optics_nbands(CS%optics), h, tv, CS%aggregate_FW_forcing, CS%evap_CFL_limit, &
-            CS%minimum_forcing_depth, cTKE, dSV_dT, dSV_dS, SkinBuoyFlux=SkinBuoyFlux, MLD_h=visc%h_ML_param)
-    call ML_budget_stage_end(CS%ML_budget, MLB_BFLUX, h, tv, G, GV)
+    if (associated(CS%ML_budget)) then
+      ! Also determine the heating by penetrating shortwave radiation for the mixed layer budget.
+      allocate(pen_SW_dT(SZI_(G),SZJ_(G),SZK_(GV)), source=0.0)
+      call applyBoundaryFluxesInOut(CS%diabatic_aux_CSp, G, GV, US, dt, fluxes, CS%optics, &
+              optics_nbands(CS%optics), h, tv, CS%aggregate_FW_forcing, CS%evap_CFL_limit, &
+              CS%minimum_forcing_depth, cTKE, dSV_dT, dSV_dS, SkinBuoyFlux=SkinBuoyFlux, MLD_h=visc%h_ML_param, &
+              pen_SW_dT=pen_SW_dT)
+      call ML_budget_stage_end(CS%ML_budget, MLB_BFLUX, h, tv, G, GV, pen_SW_dT=pen_SW_dT)
+      deallocate(pen_SW_dT)
+    else
+      call applyBoundaryFluxesInOut(CS%diabatic_aux_CSp, G, GV, US, dt, fluxes, CS%optics, &
+              optics_nbands(CS%optics), h, tv, CS%aggregate_FW_forcing, CS%evap_CFL_limit, &
+              CS%minimum_forcing_depth, cTKE, dSV_dT, dSV_dS, SkinBuoyFlux=SkinBuoyFlux, MLD_h=visc%h_ML_param)
+    endif
 
     if (CS%debug) then
       call hchksum(ent_t, "after applyBoundaryFluxes ent_t", G%HI, haloshift=0, unscale=GV%H_to_MKS)
