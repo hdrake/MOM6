@@ -35,17 +35,17 @@ integer, parameter, public :: MLB_ALE_ADJ  = 9  !< Adjustments prior to ALE regr
 integer, parameter, public :: MLB_REMAP    = 10 !< ALE regridding and remapping
 integer, parameter, public :: MLB_OTHER    = 11 !< Any other change, e.g. data assimilation increments
 integer, parameter :: MLB_ENTRAIN_H   = 12 !< Change of the mixed layer depth H
-integer, parameter :: MLB_ENTRAIN_ETA = 13 !< Change of the mixed layer base height due to the free surface
-integer, parameter :: MLB_VADV        = 14 !< Lagrangian displacement of the mixed layer base
-integer, parameter :: MLB_PEN_SW      = 15 !< Absorption of penetrating shortwave radiation
-integer, parameter :: NUM_STAGES      = 15 !< The number of distinct budget terms
+integer, parameter :: MLB_VADV        = 13 !< Vertical motion of the grid relative to a mixed layer base that
+                                           !! stays at depth H below the moving free surface
+integer, parameter :: MLB_PEN_SW      = 14 !< Absorption of penetrating shortwave radiation
+integer, parameter :: NUM_STAGES      = 14 !< The number of distinct budget terms
 !>@}
 
 !> Short names of the budget terms, used in diagnostic names
 character(len=12), parameter :: stage_name(NUM_STAGES) = (/ &
     "adv         ", "hdiff       ", "frazil      ", "geotherm    ", "bflux       ", "vmix        ", &
     "column      ", "sponge      ", "ale_adj     ", "remap       ", "other       ", "entrain_H   ", &
-    "entrain_eta ", "vadv        ", "pen_sw      " /)
+    "vadv        ", "pen_sw      " /)
 !> Descriptions of the budget terms, used in diagnostic long names
 character(len=80), parameter :: stage_desc(NUM_STAGES) = (/ &
     "dynamics and tracer advection                                                   ", &
@@ -60,8 +60,7 @@ character(len=80), parameter :: stage_desc(NUM_STAGES) = (/ &
     "ALE regridding and remapping, at a fixed mixed layer base                       ", &
     "other unattributed changes                                                      ", &
     "entrainment due to changes in the mixed layer depth                             ", &
-    "entrainment due to free surface height changes at fixed mixed layer depth       ", &
-    "Lagrangian vertical motion of the mixed layer base                              ", &
+    "vertical advection through a mixed layer base that moves with the free surface  ", &
     "absorption of penetrating shortwave radiation                                   " /)
 
 !>@{ Groups of tracers that share a reference thickness
@@ -344,11 +343,9 @@ subroutine group_stage_end(CS, grp, stage, h, G, GV, pen_SW_dT)
   real :: wt_h(SZK_(GV)) ! The thickness of each layer at the end of the stage within the grid-following
                    ! mixed layer region [H ~> m]
   real :: V_gf     ! The thickness of the grid-following mixed layer region at the end of the stage [H ~> m]
-  real :: dh_tot   ! The change in total column thickness during the stage [H ~> m]
   real :: z_top    ! The thickness above the top of a layer in the reference state [H ~> m]
   real :: wt       ! The fraction of a layer within the mixed layer in the reference state [nondim]
   real :: CH_gf    ! The tracer average over the grid-following region [CU ~> conc]
-  real :: CH_old_base ! The tracer average down to the previous physical depth of the base [CU ~> conc]
   real :: CH_new   ! The tracer average down to depth H below the new surface [CU ~> conc]
   real :: dT_sw    ! The grid-following average temperature change due to penetrating shortwave [C ~> degC]
   integer :: i, j, k, m, nz
@@ -358,7 +355,7 @@ subroutine group_stage_end(CS, grp, stage, h, G, GV, pen_SW_dT)
 
   do j=G%jsc,G%jec ; do i=G%isc,G%iec ; if (G%mask2dT(i,j) > 0.0) then
     ! Find the thickness at the end of the stage of the region that followed the grid.
-    V_gf = 0.0 ; z_top = 0.0 ; dh_tot = 0.0
+    V_gf = 0.0 ; z_top = 0.0
     do k=1,nz
       if (z_top >= CS%H_ML(i,j)) then
         wt = 0.0
@@ -370,12 +367,10 @@ subroutine group_stage_end(CS, grp, stage, h, G, GV, pen_SW_dT)
       wt_h(k) = wt * h(i,j,k)
       V_gf = V_gf + wt_h(k)
       z_top = z_top + CS%h_ref(i,j,k,grp)
-      dh_tot = dh_tot + (h(i,j,k) - CS%h_ref(i,j,k,grp))
     enddo
 
     do m=1,CS%ntr ; if (CS%group(m) == grp) then
       CH_gf = column_mean(V_gf, h(i,j,:), CS%Reg%Tr(m)%t(i,j,:), nz)
-      CH_old_base = column_mean(max(CS%H_ML(i,j) + dh_tot, 0.0), h(i,j,:), CS%Reg%Tr(m)%t(i,j,:), nz)
       CH_new = column_mean(CS%H_ML(i,j), h(i,j,:), CS%Reg%Tr(m)%t(i,j,:), nz)
       CS%acc(i,j,stage,m) = CS%acc(i,j,stage,m) + (CH_gf - CS%CH_ref(i,j,m))
       if (present(pen_SW_dT) .and. (m == CS%ind_T) .and. (V_gf > 0.0)) then
@@ -386,8 +381,10 @@ subroutine group_stage_end(CS, grp, stage, h, G, GV, pen_SW_dT)
         CS%acc(i,j,stage,m) = CS%acc(i,j,stage,m) - dT_sw
         CS%acc(i,j,MLB_PEN_SW,m) = CS%acc(i,j,MLB_PEN_SW,m) + dT_sw
       endif
-      CS%acc(i,j,MLB_VADV,m) = CS%acc(i,j,MLB_VADV,m) + (CH_old_base - CH_gf)
-      CS%acc(i,j,MLB_ENTRAIN_ETA,m) = CS%acc(i,j,MLB_ENTRAIN_ETA,m) + (CH_new - CH_old_base)
+      ! Re-anchor the region at depth H below the new free surface.  The change is the vertical advection
+      ! of the tracer through a mixed layer base that moves with the free surface (the grid's motion
+      ! relative to that base, including the change in the base height as the surface moves).
+      CS%acc(i,j,MLB_VADV,m) = CS%acc(i,j,MLB_VADV,m) + (CH_new - CH_gf)
       CS%CH_ref(i,j,m) = CH_new
     endif ; enddo
     do k=1,nz ; CS%h_ref(i,j,k,grp) = h(i,j,k) ; enddo
