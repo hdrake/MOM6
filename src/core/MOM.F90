@@ -69,6 +69,7 @@ use MOM_diabatic_driver,       only : diabatic, diabatic_driver_init, diabatic_C
 use MOM_diabatic_driver,       only : adiabatic, adiabatic_driver_init, diabatic_driver_end
 use MOM_diabatic_driver,       only : register_diabatic_restarts
 use MOM_ML_tracer_budget,      only : ML_tracer_budget_CS, ML_budget_set_state, ML_budget_stage_end
+use MOM_ML_tracer_budget,      only : ML_budget_register_tracers
 use MOM_ML_tracer_budget,      only : ML_budget_post, MLB_ADV, MLB_HDIFF, MLB_ALE_ADJ, MLB_REMAP, MLB_OTHER
 use MOM_stochastics,           only : stochastics_init, update_stochastics, stochastic_CS, apply_skeb
 use MOM_diagnostics,           only : calculate_diagnostic_fields, MOM_diagnostics_init
@@ -1090,7 +1091,7 @@ subroutine step_MOM(forces_in, fluxes_in, sfc_state, Time_start, time_int_in, CS
                           CS%CDp, p_surf, CS%t_dyn_rel_diag, CS%diag_pre_sync,&
                           G, GV, US, CS%diagnostics_CSp)
       call post_tracer_diagnostics_at_sync(CS%Tracer_reg, h, CS%diag_pre_sync, CS%diag, G, GV, CS%t_dyn_rel_diag)
-      call ML_budget_post(CS%ML_budget_CSp, h, CS%tv, CS%t_dyn_rel_diag, G, GV)
+      call ML_budget_post(CS%ML_budget_CSp, h, CS%t_dyn_rel_diag, G, GV)
       call post_tracer_integral_diagnostics(G, GV, US, CS%Tracer_reg, h, CS%tv, CS%diag)
 
       call diag_copy_diag_to_storage(CS%diag_pre_sync, h, CS%diag)
@@ -1630,11 +1631,11 @@ subroutine step_MOM_tracer_dyn(CS, G, GV, US, h, Time_local)
   endif
 
   if (CS%debug) call MOM_tracer_chksum("Post-advect ", CS%tracer_Reg, G)
-  call ML_budget_stage_end(CS%ML_budget_CSp, MLB_ADV, h, CS%tv, G, GV)
+  call ML_budget_stage_end(CS%ML_budget_CSp, MLB_ADV, h, G, GV)
 
   call tracer_hordiff(h, CS%t_dyn_rel_adv, CS%MEKE, CS%VarMix, CS%visc, G, GV, US, &
                       CS%tracer_diff_CSp, CS%tracer_Reg, CS%tv)
-  call ML_budget_stage_end(CS%ML_budget_CSp, MLB_HDIFF, h, CS%tv, G, GV)
+  call ML_budget_stage_end(CS%ML_budget_CSp, MLB_HDIFF, h, G, GV)
   if (CS%debug) call MOM_tracer_chksum("Post-diffuse ", CS%tracer_Reg, G)
   if (showCallTree) call callTree_waypoint("finished tracer advection/diffusion (step_MOM)")
   if (associated(CS%OBC)) then
@@ -1741,7 +1742,7 @@ subroutine step_MOM_thermo(CS, G, GV, US, u, v, h, tv, fluxes, dtdia, &
       call MOM_thermo_chksum("Pre-oda ", tv, G, US, haloshift=0)
     endif
     call apply_oda_tracer_increments(dtdia, Time_end_thermo, G, GV, tv, h, CS%odaCS)
-    call ML_budget_stage_end(CS%ML_budget_CSp, MLB_OTHER, h, tv, G, GV)
+    call ML_budget_stage_end(CS%ML_budget_CSp, MLB_OTHER, h, G, GV)
     if (CS%debug) then
       call MOM_thermo_chksum("Post-oda ", tv, G, US, haloshift=0)
     endif
@@ -1936,7 +1937,7 @@ subroutine ALE_regridding_and_remapping(CS, G, GV, US, u, v, h, tv, dtdia, Time_
   call ALE_update_regrid_weights(dtdia, CS%ALE_CSp)
   ! Do any necessary adjustments ot the state prior to remapping.
   call pre_ALE_adjustments(G, GV, US, h, tv, CS%tracer_Reg, CS%ALE_CSp, u, v)
-  call ML_budget_stage_end(CS%ML_budget_CSp, MLB_ALE_ADJ, h, tv, G, GV)
+  call ML_budget_stage_end(CS%ML_budget_CSp, MLB_ALE_ADJ, h, G, GV)
   ! Adjust the target grids for diagnostics, in case there have been thickness adjustments.
   call diag_update_remap_grids(CS%diag)
 
@@ -1990,7 +1991,7 @@ subroutine ALE_regridding_and_remapping(CS, G, GV, US, u, v, h, tv, dtdia, Time_
   do k=1,nz ; do j=js-1,je+1 ; do i=is-1,ie+1
     h(i,j,k) = h_new(i,j,k)
   enddo ; enddo ; enddo
-  call ML_budget_stage_end(CS%ML_budget_CSp, MLB_REMAP, h, tv, G, GV)
+  call ML_budget_stage_end(CS%ML_budget_CSp, MLB_REMAP, h, G, GV)
 
   if (showCallTree) call callTree_waypoint("finished ALE_regrid (ALE_regridding_and_remapping)")
   call cpu_clock_end(id_clock_ALE)
@@ -3852,6 +3853,7 @@ subroutine initialize_MOM(Time, Time_init, param_file, dirs, CS, &
   call register_diags(Time, G, GV, US, CS%IDs, CS%diag)
   call register_transport_diags(Time, G, GV, US, CS%transport_IDs, CS%diag)
   call extract_diabatic_member(CS%diabatic_CSp, use_KPP=use_KPP, ML_budget_CSp=CS%ML_budget_CSp)
+  call ML_budget_register_tracers(CS%ML_budget_CSp, CS%tracer_Reg, CS%tv, Time, G, GV, US)
   call register_tracer_diagnostics(CS%tracer_Reg, CS%h, Time, diag, G, GV, US, &
                                    CS%use_ALE_algorithm, use_KPP)
   if (CS%use_ALE_algorithm) then
@@ -4015,7 +4017,7 @@ subroutine finish_MOM_initialization(Time, dirs, CS)
                     CS%sum_output_CSp, CS%tracer_flow_CSp)
 
   ! Set the reference state for the mixed layer tracer budget diagnostics.
-  call ML_budget_set_state(CS%ML_budget_CSp, CS%h, CS%tv, G, GV)
+  call ML_budget_set_state(CS%ML_budget_CSp, CS%h, G, GV)
 
   call callTree_leave("finish_MOM_initialization()")
   call cpu_clock_end(id_clock_init)
