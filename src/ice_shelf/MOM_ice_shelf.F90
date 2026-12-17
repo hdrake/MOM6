@@ -58,8 +58,8 @@ use MOM_ice_shelf_dynamics, only : ice_shelf_dyn_CS, update_ice_shelf, write_ice
 use MOM_ice_shelf_dynamics, only : register_ice_shelf_dyn_restarts, initialize_ice_shelf_dyn
 use MOM_ice_shelf_dynamics, only : ice_shelf_min_thickness_calve, change_in_draft
 use MOM_ice_shelf_dynamics, only : ice_time_step_CFL, ice_shelf_dyn_end, IS_dynamics_post_data
-use MOM_ice_shelf_dynamics, only : volume_above_floatation, masked_var_grounded
-use MOM_ice_shelf_initialize, only : initialize_ice_thickness
+use MOM_ice_shelf_dynamics, only : volume_above_floatation, masked_var_grounded, find_under_ice_column
+use MOM_ice_shelf_initialize, only : initialize_ice_thickness, initialize_ice_basal_melt
 !MJH use MOM_ice_shelf_initialize, only : initialize_ice_shelf_boundary
 use MOM_ice_shelf_state, only : ice_shelf_state, ice_shelf_state_end, ice_shelf_state_init
 use user_shelf_init, only : USER_initialize_shelf_mass, USER_update_shelf_mass
@@ -138,6 +138,10 @@ type, public :: ice_shelf_CS ; private
                        !< This number should be specified by the user.
   real :: col_mass_melt_threshold !< An ocean column mass below the iceshelf below which melting
                        !! does not occur [R Z ~> kg m-2]
+  logical :: prescribed_basal_melt !< If true, melt the base of floating ice at a prescribed rate.
+                       !! This is only available without an ocean.
+  real, allocatable :: basal_melt_rate(:,:) !< The prescribed basal melt rate where the ice floats,
+                       !! positive for melting [R Z T-1 ~> kg m-2 s-1]
   logical :: mass_from_file !< Read the ice shelf mass from a file every dt
   logical :: ustar_shelf_from_vel !< If true, use the surface velocities, and not the previous
                        !! values of the stresses to set ustar.
@@ -2001,6 +2005,18 @@ subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init,
                  units="m", scale=US%m_to_Z, default=0.0)
   CS%col_mass_melt_threshold =  CS%Rho_ocn * col_thick_melt_thresh
 
+  call get_param(param_file, mdl, "PRESCRIBED_ICE_BASAL_MELT", CS%prescribed_basal_melt, &
+                 "If true, melt the base of the ice at a prescribed rate wherever it floats over "//&
+                 "a water column thicker than COL_THICK_MELT_THRESHOLD, as found from the evolving "//&
+                 "geometry at every ice time step. This is only available in ice-only runs.", &
+                 default=.false., do_not_log=.not.CS%solo_ice_sheet)
+  if (CS%prescribed_basal_melt .and. .not.(CS%solo_ice_sheet .and. CS%active_shelf_dynamics)) &
+    call MOM_error(FATAL, "MOM_ice_shelf, initialize_ice_shelf: PRESCRIBED_ICE_BASAL_MELT requires "//&
+                   "an ice-only run with a dynamic ice shelf. With an ocean, melt comes from the ocean.")
+  if (CS%prescribed_basal_melt .and. CS%rotate_index) &
+    call MOM_error(FATAL, "MOM_ice_shelf, initialize_ice_shelf: PRESCRIBED_ICE_BASAL_MELT has not "//&
+                   "been implemented with ROTATE_INDEX.")
+
   call get_param(param_file, mdl, "READ_TIDEAMP", read_TIDEAMP, &
                  "If true, read a file (given by TIDEAMP_FILE) containing "//&
                  "the tidal amplitude with INT_TIDE_DISSIPATION.", default=.false.)
@@ -2277,6 +2293,11 @@ subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init,
 
   if (CS%active_shelf_dynamics .and. .not.CS%isthermo) then
     ISS%water_flux(:,:) = 0.0
+  endif
+
+  if (CS%prescribed_basal_melt) then
+    allocate(CS%basal_melt_rate(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+    call initialize_ice_basal_melt(CS%basal_melt_rate, G, US, param_file)
   endif
 
   if (CS%shelf_mass_is_dynamic) &
@@ -2913,6 +2934,7 @@ subroutine ice_shelf_end(CS)
   if (.not.associated(CS)) return
 
   call ice_shelf_state_end(CS%ISS)
+  if (allocated(CS%basal_melt_rate)) deallocate(CS%basal_melt_rate)
 
   if (CS%active_shelf_dynamics) call ice_shelf_dyn_end(CS%dCS)
 
@@ -2949,7 +2971,10 @@ subroutine solo_step_ice_shelf(CS, time_interval, nsteps, Time, min_time_step_in
                                !for all ice sheets, Antarctica only, or Greenland only [Z L2 ~> m3]
   real, dimension(SZI_(CS%grid),SZJ_(CS%grid)) :: &
     dh_adott_sum, &    ! Surface melt/accumulation over a full time step, used for diagnostics [Z ~> m]
-    dh_adott           ! Surface melt/accumulation over a partial time step, used for diagnostics [Z ~> m]
+    dh_adott, &        ! Surface melt/accumulation over a partial time step, used for diagnostics [Z ~> m]
+    dh_bdott_sum, &    ! Basal melt/accumulation over a full time step, used for diagnostics [Z ~> m]
+    h_prev, &          ! The ice thickness before basal melt is applied [Z ~> m]
+    melt_sum           ! The basal melt applied over a full time step [R Z ~> kg m-2]
 
   G => CS%grid
   US => CS%US
@@ -2974,6 +2999,7 @@ subroutine solo_step_ice_shelf(CS, time_interval, nsteps, Time, min_time_step_in
   dh_adott(:,:)=0.0
 
   if (CS%smb_diag) dh_adott_sum(:,:) = 0.0
+  dh_bdott_sum(:,:) = 0.0 ; melt_sum(:,:) = 0.0
 
   !calculate previous volumes above floatation
   if (CS%id_dvafdt     > 0) call volume_above_floatation(CS%dCS, G, ISS, vaf0)                 !all ice sheet
@@ -2991,6 +3017,17 @@ subroutine solo_step_ice_shelf(CS, time_interval, nsteps, Time, min_time_step_in
       call MOM_error(FATAL, "MOM_ice_shelf:solo_step_ice_shelf: abnormally small timestep "//mesg)
     else
       call MOM_mesg("solo_step_ice_shelf: "//mesg, 5)
+    endif
+
+    ! As in shelf_calc_flux, basal melt is applied before surface accumulation.
+    if (CS%prescribed_basal_melt) then
+      h_prev(is:ie,js:je) = ISS%h_shelf(is:ie,js:je)
+      call set_prescribed_basal_melt(CS, ISS, G)
+      call change_thickness_using_melt(CS, ISS, G, US, time_step, fluxes_in)
+      do j=js,je ; do i=is,ie
+        dh_bdott_sum(i,j) = dh_bdott_sum(i,j) + (ISS%h_shelf(i,j) - h_prev(i,j))
+        melt_sum(i,j) = melt_sum(i,j) + (ISS%water_flux(i,j) * time_step)
+      enddo ; enddo
     endif
 
     if (CS%smb_diag) dh_adott(is:ie,js:je) = ISS%h_shelf(is:ie,js:je)
@@ -3021,11 +3058,38 @@ subroutine solo_step_ice_shelf(CS, time_interval, nsteps, Time, min_time_step_in
   if (CS%id_h_shelf > 0)      call post_data(CS%id_h_shelf      ,ISS%h_shelf     ,CS%diag)
   if (CS%id_dhdt_shelf > 0)   call post_data(CS%id_dhdt_shelf   ,ISS%dhdt_shelf  ,CS%diag)
   if (CS%id_h_mask > 0)       call post_data(CS%id_h_mask       ,ISS%hmask       ,CS%diag)
-  call process_and_post_scalar_data(CS, vaf0, vaf0_A, vaf0_G, Ifull_time_step, dh_adott, dh_adott*0.0)
+  if (CS%prescribed_basal_melt .and. (CS%id_melt > 0)) then
+    melt_sum(is:ie,js:je) = melt_sum(is:ie,js:je) * Ifull_time_step
+    call post_data(CS%id_melt, melt_sum, CS%diag)
+  endif
+  call process_and_post_scalar_data(CS, vaf0, vaf0_A, vaf0_G, Ifull_time_step, dh_adott, dh_bdott_sum)
   call disable_averaging(CS%diag)
 
   call IS_dynamics_post_data(full_time_step, Time, CS%dCS, ISS, G)
 end subroutine solo_step_ice_shelf
+
+!> Set the basal melt flux of an ice-only run from the prescribed rate and the present geometry.
+!! Melting is limited to ice that floats over a water column thicker than COL_THICK_MELT_THRESHOLD,
+!! which is the condition that shelf_calc_flux applies to the ocean's column mass.
+subroutine set_prescribed_basal_melt(CS, ISS, G)
+  type(ice_shelf_CS),    intent(in)    :: CS  !< The ice shelf control structure
+  type(ice_shelf_state), intent(inout) :: ISS !< The ice-shelf state
+  type(ocean_grid_type), intent(in)    :: G   !< The ice shelf's grid structure
+
+  real, dimension(SZDI_(G),SZDJ_(G)) :: col_thick ! The water column thickness beneath the ice [Z ~> m]
+  integer :: i, j
+
+  call find_under_ice_column(CS%dCS, G, ISS%h_shelf, col_thick)
+
+  do j=G%jsc,G%jec ; do i=G%isc,G%iec
+    if ((ISS%area_shelf_h(i,j) > 0.0) .and. (CS%Rho_ocn * col_thick(i,j) > CS%col_mass_melt_threshold)) then
+      ISS%water_flux(i,j) = CS%basal_melt_rate(i,j)
+    else
+      ISS%water_flux(i,j) = 0.0
+    endif
+  enddo ; enddo
+
+end subroutine set_prescribed_basal_melt
 
 !> Post_data calls for ice-sheet scalars
 subroutine process_and_post_scalar_data(CS, vaf0, vaf0_A, vaf0_G, Itime_step, dh_adott, dh_bdott)
