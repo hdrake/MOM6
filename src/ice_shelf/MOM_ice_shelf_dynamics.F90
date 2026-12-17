@@ -41,7 +41,7 @@ implicit none ; private
 public register_ice_shelf_dyn_restarts, initialize_ice_shelf_dyn, update_ice_shelf, IS_dynamics_post_data
 public ice_time_step_CFL, ice_shelf_dyn_end, change_in_draft, write_ice_shelf_energy
 public shelf_advance_front, ice_shelf_min_thickness_calve, calve_to_mask, volume_above_floatation
-public masked_var_grounded
+public masked_var_grounded, find_under_ice_column
 
 ! SSA inner solver flags
 integer, parameter :: INNER_CG = 1       !< Conjugate gradient (default)
@@ -5064,6 +5064,25 @@ subroutine update_OD_ffrac_uncoupled(CS, G, h_shelf)
   enddo
 
 end subroutine update_OD_ffrac_uncoupled
+
+!> Find the thickness of the water column beneath ice of a given thickness, from flotation alone.
+!! It is zero where the ice is grounded.
+subroutine find_under_ice_column(CS, G, h_shelf, col_thick)
+  type(ice_shelf_dyn_CS), intent(in)  :: CS !< The ice shelf dynamics control structure
+  type(ocean_grid_type),  intent(in)  :: G  !< The grid structure used by the ice shelf.
+  real, dimension(SZDI_(G),SZDJ_(G)), &
+                          intent(in)  :: h_shelf !< The thickness of the ice shelf [Z ~> m].
+  real, dimension(SZDI_(G),SZDJ_(G)), &
+                          intent(out) :: col_thick !< The water column thickness beneath the ice [Z ~> m].
+
+  integer :: i, j
+
+  col_thick(:,:) = 0.0
+  do j=G%jsc,G%jec ; do i=G%isc,G%iec
+    col_thick(i,j) = max(CS%bed_elev(i,j) - (CS%rhoi_rhow * h_shelf(i,j)), 0.0)
+  enddo ; enddo
+
+end subroutine find_under_ice_column
 
 subroutine change_in_draft(CS, G, h_shelf0, h_shelf1, ddraft)
   type(ice_shelf_dyn_CS), intent(inout) :: CS !< A pointer to the ice shelf control structure

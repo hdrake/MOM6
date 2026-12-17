@@ -25,6 +25,7 @@ public initialize_ice_shelf_boundary_from_file
 public initialize_ice_C_basal_friction
 public initialize_ice_AGlen
 public initialize_ice_SMB
+public initialize_ice_basal_melt
 ! A note on unit descriptions in comments: MOM6 uses units that can be rescaled for dimensional
 ! consistency testing. These are noted in comments with units like Z, H, L, and T, along with
 ! their mks counterparts with notation like "a velocity [Z T-1 ~> m s-1]".  If the units
@@ -726,4 +727,52 @@ subroutine initialize_ice_SMB(SMB, G, US, PF)
 
   endif
 end subroutine initialize_ice_SMB
+
+!> Read the basal melt rate that is prescribed beneath floating ice in an ice-only run.
+subroutine initialize_ice_basal_melt(basal_melt, G, US, PF)
+  type(ocean_grid_type), intent(in)    :: G  !< The ice shelf's grid structure
+  real, dimension(SZDI_(G),SZDJ_(G)), &
+                         intent(inout) :: basal_melt !< The melt rate where the ice floats, positive
+                                             !! for melting [R Z T-1 ~> kg m-2 s-1]
+  type(unit_scale_type), intent(in)    :: US !< A structure containing unit conversion factors
+  type(param_file_type), intent(in)    :: PF !< A structure to parse for run-time parameters
+
+  real :: melt_val  ! A spatially uniform melt rate [R Z T-1 ~> kg m-2 s-1]
+  character(len=40)  :: mdl = "initialize_ice_basal_melt" ! This subroutine's name.
+  character(len=200) :: config, varname, inputdir, filename, melt_file
+
+  call get_param(PF, mdl, "ICE_BASAL_MELT_CONFIG", config, &
+                 "This specifies how the prescribed basal melt rate is set. "//&
+                 "Valid values are: CONSTANT and FILE.", default="CONSTANT")
+
+  select case (trim(config))
+  case ("CONSTANT")
+    call get_param(PF, mdl, "ICE_BASAL_MELT", melt_val, &
+                 "The prescribed basal melt rate where the ice floats, positive for melting.", &
+                 units="kg m-2 s-1", default=0.0, scale=US%kg_m2s_to_RZ_T)
+    basal_melt(:,:) = melt_val
+
+  case ("FILE")
+    call get_param(PF, mdl, "INPUTDIR", inputdir, default=".")
+    inputdir = slasher(inputdir)
+    call get_param(PF, mdl, "ICE_BASAL_MELT_FILE", melt_file, &
+                 "The file from which the prescribed basal melt rate is read.", &
+                 default="ice_basal_melt.nc")
+    filename = trim(inputdir)//trim(melt_file)
+    call log_param(PF, mdl, "INPUTDIR/ICE_BASAL_MELT_FILE", filename)
+    call get_param(PF, mdl, "ICE_BASAL_MELT_VARNAME", varname, &
+                 "The variable to use as the prescribed basal melt rate.", &
+                 default="basal_melt")
+
+    if (.not.file_exists(filename, G%Domain)) call MOM_error(FATAL, &
+      "MOM_ice_shelf_initialize, initialize_ice_basal_melt: Unable to open "//trim(filename))
+    call MOM_read_data(filename, trim(varname), basal_melt, G%Domain, scale=US%kg_m2s_to_RZ_T)
+
+  case default
+    call MOM_error(FATAL, "MOM_ice_shelf_initialize, initialize_ice_basal_melt: "//&
+                   "Unrecognized ICE_BASAL_MELT_CONFIG "//trim(config))
+  end select
+
+end subroutine initialize_ice_basal_melt
+
 end module MOM_ice_shelf_initialize
