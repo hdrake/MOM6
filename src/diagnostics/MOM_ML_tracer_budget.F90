@@ -325,6 +325,8 @@ end subroutine ML_budget_set_state
 !> Record the changes in the mixed-layer-averaged tracers since the end of the previous stage,
 !! attributing them to the stage that has just ended.  The mixed layer region is held fixed relative
 !! to the grid during the stage, and is then re-anchored to depth H below the new free surface.
+!! During ALE regridding and remapping the region is instead held at depth H, because the water does
+!! not move with the grid.
 subroutine ML_budget_stage_end(CS, stage, h, G, GV, h_passive, pen_SW_dT)
   type(ML_tracer_budget_CS), pointer    :: CS    !< The control structure for this module
   integer,                   intent(in) :: stage !< The stage that has just ended
@@ -401,8 +403,14 @@ subroutine group_stage_end(CS, grp, stage, h, G, GV, pen_SW_dT)
     enddo
 
     do m=1,CS%ntr ; if (CS%group(m) == grp) then
-      CH_gf = column_mean(V_gf, h(i,j,:), CS%Reg%Tr(m)%t(i,j,:), nz)
       CH_new = column_mean(CS%H_ML(i,j), h(i,j,:), CS%Reg%Tr(m)%t(i,j,:), nz)
+      if (stage == MLB_REMAP) then
+        ! Regridding moves the grid but not the water, so the region is fixed in space, not to the grid.
+        ! The change is then only due to remapping errors, with no contribution to vertical advection.
+        CH_gf = CH_new
+      else
+        CH_gf = column_mean(V_gf, h(i,j,:), CS%Reg%Tr(m)%t(i,j,:), nz)
+      endif
       CS%acc(i,j,stage,m) = CS%acc(i,j,stage,m) + (CH_gf - CS%CH_ref(i,j,m))
       if (present(pen_SW_dT) .and. (m == CS%ind_T) .and. (V_gf > 0.0)) then
         ! Move the part of the change due to penetrating shortwave into its own term.
