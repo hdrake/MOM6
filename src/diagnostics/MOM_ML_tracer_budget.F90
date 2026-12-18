@@ -63,7 +63,7 @@ character(len=80), parameter :: stage_desc(NUM_STAGES) = (/ &
     "tracer package column physics, including passive tracer fluxes and mixing       ", &
     "sponges                                                                         ", &
     "adjustments before ALE regridding                                               ", &
-    "ALE regridding and remapping, at a fixed mixed layer base                       ", &
+    "errors of ALE remapping and of treating layers as uniform, at a fixed base      ", &
     "other unattributed changes                                                      ", &
     "stochastically perturbed parameterization tendencies (SPPT)                     ", &
     "entrainment due to changes in the mixed layer depth                             ", &
