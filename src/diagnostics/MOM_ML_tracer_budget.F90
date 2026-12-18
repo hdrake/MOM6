@@ -21,6 +21,7 @@ implicit none ; private
 
 public register_ML_budget_restarts, ML_tracer_budget_init, ML_budget_register_tracers
 public ML_budget_set_state, ML_budget_stage_end, ML_budget_set_H, ML_budget_set_H_from_density
+public ML_budget_hold_state
 public ML_budget_post, ML_tracer_budget_end
 
 !>@{ Identifiers of the stages of a thermodynamic time step at whose end the change in the
@@ -88,6 +89,9 @@ type, public :: ML_tracer_budget_CS ; private
   logical :: initialized = .false. !< True once the reference state has been set
   integer :: ntr = 0               !< The number of tracers whose budgets are diagnosed
   integer :: ind_T = 0             !< The index of temperature in the tracer registry, or 0
+  integer :: ind_S = 0             !< The index of salinity in the tracer registry, or 0
+  logical :: held = .false.        !< True between a call to ML_budget_hold_state and the next update of
+                                   !! the mixed layer depth
   integer :: H_source = ML_H_FROM_EPBL !< The source of the mixed layer depth, ML_H_FROM_EPBL,
                                    !! ML_H_FROM_KPP or ML_H_FROM_DENSITY
   real :: drho_ML = 0.0            !< The potential density difference from the reference depth that
@@ -99,6 +103,8 @@ type, public :: ML_tracer_budget_CS ; private
   real, allocatable :: H_ML(:,:)   !< The mixed layer thickness currently in use [H ~> m or kg m-2]
   real, allocatable :: h_ref(:,:,:,:) !< The layer thicknesses at the end of the latest stage, for each
                                    !! group of tracers [H ~> m or kg m-2]
+  real, allocatable :: T_hold(:,:,:) !< The temperatures before the boundary fluxes [C ~> degC]
+  real, allocatable :: S_hold(:,:,:) !< The salinities before the boundary fluxes [S ~> ppt]
   real, allocatable :: CH_ref(:,:,:) !< The mixed-layer-averaged tracers at the end of the latest
                                    !! stage, in the tracers' internal units [CU ~> conc]
   real, allocatable :: CH_post(:,:,:) !< The mixed-layer-averaged tracers at the time of the
@@ -221,6 +227,10 @@ subroutine ML_tracer_budget_init(Time, G, GV, US, param_file, diag, CS)
       "The depth of the reference potential density with ML_BUDGET_H_SOURCE = DENSITY.", &
       units="m", default=0.0, scale=US%m_to_Z, do_not_log=(CS%H_source /= ML_H_FROM_DENSITY))
   allocate(CS%h_ref(SZI_(G),SZJ_(G),SZK_(GV),2), source=0.0)
+  if (CS%H_source == ML_H_FROM_EPBL) then
+    allocate(CS%T_hold(SZI_(G),SZJ_(G),SZK_(GV)), source=0.0)
+    allocate(CS%S_hold(SZI_(G),SZJ_(G),SZK_(GV)), source=0.0)
+  endif
 
   CS%id_H = register_diag_field('ocean_model', 'ML_budget_H', diag%axesT1, Time, &
       'Mixed layer thickness used in the mixed layer tracer budgets (a mass per unit area in '//&
@@ -265,7 +275,7 @@ subroutine ML_budget_register_tracers(CS, Reg, tv, Time, G, GV, US)
     if (associated(Reg%Tr(m)%t, tv%T)) then
       CS%group(m) = GRP_ACTIVE ; CS%ind_T = m
     elseif (associated(Reg%Tr(m)%t, tv%S)) then
-      CS%group(m) = GRP_ACTIVE
+      CS%group(m) = GRP_ACTIVE ; CS%ind_S = m
     endif
 
     root = Reg%Tr(m)%flux_nameroot
@@ -325,8 +335,8 @@ end subroutine ML_budget_set_state
 !> Record the changes in the mixed-layer-averaged tracers since the end of the previous stage,
 !! attributing them to the stage that has just ended.  The mixed layer region is held fixed relative
 !! to the grid during the stage, and is then re-anchored to depth H below the new free surface.
-!! During ALE regridding and remapping the region is instead held at depth H, because the water does
-!! not move with the grid.
+!! During ALE regridding and remapping, and the adjustments before them, the region is instead held at
+!! depth H, because there is no net vertical motion of the water with the grid.
 subroutine ML_budget_stage_end(CS, stage, h, G, GV, h_passive, pen_SW_dT)
   type(ML_tracer_budget_CS), pointer    :: CS    !< The control structure for this module
   integer,                   intent(in) :: stage !< The stage that has just ended
@@ -404,9 +414,11 @@ subroutine group_stage_end(CS, grp, stage, h, G, GV, pen_SW_dT)
 
     do m=1,CS%ntr ; if (CS%group(m) == grp) then
       CH_new = column_mean(CS%H_ML(i,j), h(i,j,:), CS%Reg%Tr(m)%t(i,j,:), nz)
-      if (stage == MLB_REMAP) then
-        ! Regridding moves the grid but not the water, so the region is fixed in space, not to the grid.
-        ! The change is then only due to remapping errors, with no contribution to vertical advection.
+      if ((stage == MLB_REMAP) .or. (stage == MLB_ALE_ADJ)) then
+        ! Regridding moves the grid but not the water, and the adjustments before it exchange water between
+        ! layers with no net vertical transport, so the region is fixed in space, not to the grid.  For
+        ! remapping, the change is due to remapping errors and to the change in the estimate of the part of
+        ! a layer within the mixed layer that comes from treating each layer as uniform.
         CH_gf = CH_new
       else
         CH_gf = column_mean(V_gf, h(i,j,:), CS%Reg%Tr(m)%t(i,j,:), nz)
@@ -431,9 +443,37 @@ subroutine group_stage_end(CS, grp, stage, h, G, GV, pen_SW_dT)
 
 end subroutine group_stage_end
 
+!> Save the temperatures and salinities before the boundary fluxes are applied, when the mixed layer
+!! depth is updated after the boundary fluxes but before they are mixed, as it is with energetic PBL.
+!! The next call to ML_budget_set_H then evaluates entrainment with this state, so that it does not include
+!! the fluxes that have been deposited near the surface, and the stage of the boundary fluxes should end
+!! after that call, so that the fluxes are averaged over the same mixed layer as the mixing that follows.
+subroutine ML_budget_hold_state(CS, h, tv, G, GV)
+  type(ML_tracer_budget_CS), pointer    :: CS !< The control structure for this module
+  type(ocean_grid_type),     intent(in) :: G  !< The ocean's grid structure
+  type(verticalGrid_type),   intent(in) :: GV !< The ocean's vertical grid structure
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), &
+                             intent(in) :: h  !< Layer thicknesses [H ~> m or kg m-2]
+  type(thermo_var_ptrs),     intent(in) :: tv !< Thermodynamic variables
+
+  integer :: i, j, k
+
+  if (.not.associated(CS)) return
+  if (CS%H_source /= ML_H_FROM_EPBL) return
+  ! Any changes since the end of the previous stage are recorded as unattributed.
+  call ML_budget_stage_end(CS, MLB_OTHER, h, G, GV)
+  do k=1,GV%ke ; do j=G%jsc,G%jec ; do i=G%isc,G%iec
+    CS%T_hold(i,j,k) = tv%T(i,j,k)
+    CS%S_hold(i,j,k) = tv%S(i,j,k)
+  enddo ; enddo ; enddo
+  CS%held = .true.
+
+end subroutine ML_budget_hold_state
+
 !> Update the mixed layer depth used by the budget, attributing the resulting change in the
 !! mixed-layer-averaged tracers to entrainment.  This should be called immediately after the
-!! energetic PBL scheme has determined the new mixed layer depth.
+!! boundary layer scheme has determined the new mixed layer depth.  If ML_budget_hold_state has been
+!! called, the entrainment is evaluated with the temperatures, salinities and thicknesses at that time.
 subroutine ML_budget_set_H(CS, BLD, h, tv, G, GV, source, h_passive)
   type(ML_tracer_budget_CS), pointer    :: CS  !< The control structure for this module
   type(ocean_grid_type),     intent(in) :: G   !< The ocean's grid structure
@@ -460,9 +500,11 @@ subroutine ML_budget_set_H(CS, BLD, h, tv, G, GV, source, h_passive)
 
   if (.not.associated(CS)) return
   if (source /= CS%H_source) return
-  ! Any changes since the end of the previous stage are recorded as unattributed.  This also sets
-  ! the reference thicknesses of each group to h or h_passive.
-  call ML_budget_stage_end(CS, MLB_OTHER, h, G, GV, h_passive=h_passive)
+  if (.not.CS%held) then
+    ! Any changes since the end of the previous stage are recorded as unattributed.  This also sets
+    ! the reference thicknesses of each group to h or h_passive.
+    call ML_budget_stage_end(CS, MLB_OTHER, h, G, GV, h_passive=h_passive)
+  endif
   nz = GV%ke
 
   do j=G%jsc,G%jec
@@ -489,12 +531,19 @@ subroutine ML_budget_set_H(CS, BLD, h, tv, G, GV, source, h_passive)
     endif
   do i=G%isc,G%iec ; if (G%mask2dT(i,j) > 0.0) then
     do m=1,CS%ntr
-      CH_new = column_mean(CS%H_ML(i,j), CS%h_ref(i,j,:,CS%group(m)), CS%Reg%Tr(m)%t(i,j,:), nz)
+      if (CS%held .and. (m == CS%ind_T)) then
+        CH_new = column_mean(CS%H_ML(i,j), CS%h_ref(i,j,:,CS%group(m)), CS%T_hold(i,j,:), nz)
+      elseif (CS%held .and. (m == CS%ind_S)) then
+        CH_new = column_mean(CS%H_ML(i,j), CS%h_ref(i,j,:,CS%group(m)), CS%S_hold(i,j,:), nz)
+      else
+        CH_new = column_mean(CS%H_ML(i,j), CS%h_ref(i,j,:,CS%group(m)), CS%Reg%Tr(m)%t(i,j,:), nz)
+      endif
       CS%acc(i,j,MLB_ENTRAIN_H,m) = CS%acc(i,j,MLB_ENTRAIN_H,m) + (CH_new - CS%CH_ref(i,j,m))
       CS%CH_ref(i,j,m) = CH_new
     enddo
   endif ; enddo
   enddo
+  CS%held = .false.
 
 end subroutine ML_budget_set_H
 
