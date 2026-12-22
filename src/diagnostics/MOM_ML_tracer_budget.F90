@@ -166,26 +166,24 @@ subroutine ML_tracer_budget_init(Time, G, GV, US, param_file, diag, CS)
   character(len=40) :: mdl = "MOM_ML_tracer_budget" ! This module's name.
   logical :: use_diags, restart_H, use_ePBL, use_KPP, use_ALE, use_temperature
   character(len=16) :: H_source_str ! The name of the source of the mixed layer depth
-  character(len=16) :: H_source_dflt ! The default for H_source_str
 
   call log_version(param_file, mdl, version, &
       "Online diagnostics of the budgets of mixed-layer-averaged tracer concentrations, with the "//&
-      "mixed layer depth taken from a boundary layer scheme. The budgets are evaluated by "//&
+      "mixed layer depth from a density threshold or a boundary layer scheme. The budgets are evaluated by "//&
       "differencing the mixed-layer averages at the end of each stage of the time step.")
   call get_param(param_file, mdl, "ML_BUDGET_DIAGS", use_diags, &
       "If true, enable the diagnostics of the budgets of mixed-layer-averaged temperature, salinity "//&
-      "and other tracers, with the mixed layer depth given by a boundary layer scheme.", default=.false.)
+      "and other tracers, with the mixed layer depth set by ML_BUDGET_H_SOURCE.", default=.false.)
   if (.not.use_diags) return
   call get_param(param_file, mdl, "ENERGETICS_SFC_PBL", use_ePBL, default=.false., do_not_log=.true.)
   call get_param(param_file, mdl, "USE_KPP", use_KPP, default=.false., do_not_log=.true.)
-  H_source_dflt = "EPBL" ; if (use_KPP .and. .not.use_ePBL) H_source_dflt = "KPP"
   call get_param(param_file, mdl, "ML_BUDGET_H_SOURCE", H_source_str, &
       "The source of the mixed layer depth used by the mixed layer tracer budgets:\n"//&
-      "\t EPBL - the mixed layer depth diagnosed by the energetic PBL scheme\n"//&
-      "\t KPP - the boundary layer depth diagnosed by KPP\n"//&
       "\t DENSITY - the depth at which the potential density first exceeds its value at "//&
       "ML_BUDGET_DENSITY_REF_DEPTH by ML_BUDGET_DENSITY_DIFF, found at the end of each "//&
-      "thermodynamic step", default=H_source_dflt)
+      "thermodynamic step\n"//&
+      "\t EPBL - the mixed layer depth diagnosed by the energetic PBL scheme\n"//&
+      "\t KPP - the boundary layer depth diagnosed by KPP", default="DENSITY")
   call get_param(param_file, mdl, "ML_BUDGET_RESTART_H", restart_H, &
       "If true, save the mixed layer depth used by the mixed layer tracer budget diagnostics in the "//&
       "restart files, so that the diagnostics of a restarted run match those of a continuous run.  "//&
