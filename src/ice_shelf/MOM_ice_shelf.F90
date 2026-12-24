@@ -195,6 +195,9 @@ type, public :: ice_shelf_CS ; private
                                          !! fluxes. It will avoid large increase in sea level.
   logical :: constant_sea_level_misomip  !< If true, constant_sea_level fluxes are applied only over
                                          !! the surface sponge cells from the ISOMIP/MISOMIP configuration
+  logical :: balance_shelf_melt          !< If true, the net water flux from the ice shelf into the ocean is
+                                         !! removed as virtual precipitation spread over the open ocean, so
+                                         !! the ice shelf adds no net water to the ocean.
   logical :: smb_diag                    !< If true, calculate diagnostics related to surface mass balance
   logical :: bmb_diag                    !< If true, calculate diagnostics related to basal mass balance
   real    :: min_ocean_mass_float        !< The minimum ocean mass per unit area before the ice
@@ -1462,6 +1465,9 @@ subroutine add_shelf_flux(G, US, CS, sfc_state, fluxes, time_step)
                           !! at at previous time (Time-dt)
   real, dimension(SZDI_(G),SZDJ_(G))  :: delta_draft !< change in ice shelf draft thickness [L ~> m]
                           !! since previous time (Time-dt)
+  real, dimension(SZDI_(G),SZDJ_(G))  :: shelf_FW_area !< The area through which the ice shelf's water
+                          !! flux enters the ocean, the shelf-covered part of each cell [L2 ~> m2]
+  real :: shelf_FW_total  !< The net water flux from the ice shelf into the ocean [R Z L2 T-1 ~> kg s-1]
   type(ice_shelf_state), pointer :: ISS => NULL() !< A structure with elements that describe
                                           !! the ice-shelf state
 
@@ -1529,6 +1535,42 @@ subroutine add_shelf_flux(G, US, CS, sfc_state, fluxes, time_step)
     if (associated(fluxes%salt_flux)) &
       fluxes%salt_flux(i,j) = frac_shelf * ISS%salt_flux(i,j)*CS%flux_factor + frac_open * fluxes%salt_flux(i,j)
   endif ; enddo ; enddo
+
+  ! Remove the ice shelf's net water flux into the ocean, as virtual precipitation spread uniformly
+  ! over the open ocean, so that the ice shelf adds no net water to the ocean.  The water removed is
+  ! exactly what was just added above, frac_shelf*ISS%water_flux into lprec (melt) or evap (freezing).
+  ! The balancing flux is added to vprec, so any other adjustment already in vprec is kept, and no
+  ! other surface flux is changed.
+  if (CS%balance_shelf_melt) then
+    if (.not.associated(fluxes%vprec)) call MOM_error(FATAL, "MOM_ice_shelf.F90, add_shelf_flux: "//&
+          "BALANCE_SHELF_MELT_IN_OPEN_OCEAN requires fluxes%vprec to be allocated.")
+    if ((CS%ocn_grid%isc /= G%isc) .or. (CS%ocn_grid%iec /= G%iec) .or. &
+        (CS%ocn_grid%jsc /= G%jsc) .or. (CS%ocn_grid%jec /= G%jec)) &
+      call MOM_error(FATAL, "MOM_ice_shelf.F90, add_shelf_flux: BALANCE_SHELF_MELT_IN_OPEN_OCEAN "//&
+          "requires the ocean and ice shelf grids to have the same compute-domain indices.")
+    ! The ice shelf's own grid is deliberately unmasked, so G%mask2dT is 1 over land as well; the
+    ! ocean's land mask comes from the ocean grid.  Its compute-domain indices match G here because
+    ! index rotation is disallowed with this option (see initialize_ice_shelf).
+    ! The shelf's water flux enters the ocean above only where lprec is associated, and only in
+    ! ocean cells: ice-sheet cells over land can carry a water flux that never reaches the ocean.
+    shelf_FW_area(:,:) = 0.0
+    if (associated(fluxes%lprec)) then
+      do j=js,je ; do i=is,ie ; if (ISS%area_shelf_h(i,j) > 0.0) then
+        shelf_FW_area(i,j) = CS%ocn_grid%mask2dT(i,j) * min(ISS%area_shelf_h(i,j), G%areaT(i,j))
+      endif ; enddo ; enddo
+    endif
+    bal_frac(:,:) = 0.0
+    do j=js,je ; do i=is,ie
+      bal_frac(i,j) = CS%ocn_grid%mask2dT(i,j) * max(1.0 - ISS%area_shelf_h(i,j) * G%IareaT(i,j), 0.0)
+    enddo ; enddo
+    shelf_FW_total = global_area_integral(ISS%water_flux, G, tmp_scale=US%RZ_T_to_kg_m2s, area=shelf_FW_area)
+    balancing_area = global_area_integral(bal_frac, G, tmp_scale=1.0, area=G%areaT)
+    balancing_flux = 0.0
+    if (balancing_area > 0.0) balancing_flux = shelf_FW_total / balancing_area
+    do j=js,je ; do i=is,ie
+      fluxes%vprec(i,j) = fluxes%vprec(i,j) - balancing_flux * bal_frac(i,j)
+    enddo ; enddo
+  endif
 
   if (CS%debug) then
     call hchksum(ISS%water_flux, "water_flux add shelf fluxes", G%HI, haloshift=0, unscale=US%RZ_T_to_kg_m2s)
@@ -1902,6 +1944,19 @@ subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init,
   call get_param(param_file, mdl, "CONST_SEA_LEVEL_MISOMIP", CS%constant_sea_level_misomip, &
                  "If true, constant_sea_level fluxes are applied only over "//&
                  "the surface sponge cells from the ISOMIP/MISOMIP configuration", default=.false.)
+  call get_param(param_file, mdl, "BALANCE_SHELF_MELT_IN_OPEN_OCEAN", CS%balance_shelf_melt, &
+                 "If true, remove the net water flux from the ice shelf into the ocean (basal "//&
+                 "melt less freezing) as virtual precipitation spread uniformly over the open "//&
+                 "ocean, so that the ice shelf adds no net water to the ocean.  The balancing flux "//&
+                 "is added to any existing virtual precipitation, and no other surface flux is "//&
+                 "changed.  Unlike CONST_SEA_LEVEL, this is suitable for coupled configurations.", &
+                 default=.false.)
+  if (CS%balance_shelf_melt .and. CS%constant_sea_level) call MOM_error(FATAL, &
+                 "MOM_ice_shelf.F90, initialize_ice_shelf: BALANCE_SHELF_MELT_IN_OPEN_OCEAN and "//&
+                 "CONST_SEA_LEVEL both balance the ice shelf melt; set only one of them.")
+  if (CS%balance_shelf_melt .and. CS%rotate_index) call MOM_error(FATAL, &
+                 "MOM_ice_shelf.F90, initialize_ice_shelf: BALANCE_SHELF_MELT_IN_OPEN_OCEAN does not "//&
+                 "support index rotation, because it reads the unrotated ocean grid's land mask.")
   call get_param(param_file, mdl, "MIN_OCEAN_FLOAT_THICK", dz_ocean_min_float, &
                  "The minimum ocean thickness above which the ice shelf is considered to be "//&
                  "floating when CONST_SEA_LEVEL = True.", &
