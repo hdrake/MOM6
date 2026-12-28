@@ -207,6 +207,10 @@ type, public :: ice_shelf_CS ; private
                                          !! that the ice sheet displaces [R Z L2 T-1 ~> kg s-1].
   logical :: smb_diag                    !< If true, calculate diagnostics related to surface mass balance
   logical :: bmb_diag                    !< If true, calculate diagnostics related to basal mass balance
+  logical :: balance_floating_smb        !< If true, the surface mass flux onto floating ice is removed as
+                                         !! virtual precipitation spread over the open ocean.
+  real    :: floating_smb_rate = 0.0     !< The surface mass flux onto floating ice that was applied to the
+                                         !! ice thickness in the last step [R Z L2 T-1 ~> kg s-1].
   real    :: min_ocean_mass_float        !< The minimum ocean mass per unit area before the ice
                                          !! shelf is considered to float when constant_sea_level
                                          !! is used [R Z ~> kg m-2]
@@ -960,6 +964,7 @@ subroutine shelf_calc_flux(sfc_state_in, fluxes_in, Time, time_step_in, CS)
     endif
 
     dh_adott(is:ie,js:je) = ISS%h_shelf(is:ie,js:je)
+    if (CS%balance_floating_smb) CS%floating_smb_rate = floating_shelf_smb(CS, ISS, G, US, fluxes)
     call change_thickness_using_precip(CS, ISS, G, US, fluxes, time_step, Time)
     dh_adott(is:ie,js:je) = ISS%h_shelf(is:ie,js:je) - dh_adott(is:ie,js:je)
 
@@ -1498,6 +1503,9 @@ subroutine add_shelf_flux(G, US, CS, sfc_state, fluxes, time_step)
 
   call add_shelf_pressure(G, US, CS, fluxes)
 
+  ! Remove the water that the atmosphere adds to the floating ice.
+  if (CS%balance_floating_smb) call balance_floating_shelf_smb(CS, ISS, G, fluxes)
+
   ! Determine ustar and the square magnitude of the velocity in the
   ! bottom boundary layer. Together these give the TKE source and
   ! vertical decay scale.
@@ -1795,6 +1803,91 @@ function shelf_displaced_mass(CS, ISS, G, US) result(displaced_mass)
 
 end function shelf_displaced_mass
 
+
+!> Remove from the open ocean, as virtual precipitation, the surface mass flux that the atmosphere
+!! adds to the floating part of the ice sheet.
+!!
+!! Floating ice displaces its own mass of sea water, so accumulation on it raises sea level at once,
+!! as precipitation onto the ocean does.  Accumulation on grounded ice does not, and is left alone.
+!! The rate removed is the one found by floating_shelf_smb when the flux was applied to the ice
+!! thickness, so it is zero unless the ice shelf dynamics are active.  The balancing flux is added
+!! to fluxes%vprec, so any other adjustment already in vprec is kept, and no other surface flux is
+!! changed.
+subroutine balance_floating_shelf_smb(CS, ISS, G, fluxes)
+  type(ice_shelf_CS),    intent(in)    :: CS  !< The ice shelf control structure
+  type(ice_shelf_state), intent(in)    :: ISS !< A structure with elements that describe the ice-shelf state
+  type(ocean_grid_type), intent(in)    :: G   !< The grid structure used by the ice shelf.
+  type(forcing),         intent(inout) :: fluxes !< A structure of surface fluxes that may be used/updated.
+
+  real, dimension(SZDI_(G),SZDJ_(G)) :: bal_frac  !< Fraction of the cell where the balancing flux is
+                              !! applied [nondim]
+  real :: balancing_area      !< The total area where the balancing flux is applied [L2 ~> m2]
+  real :: balancing_flux      !< The balancing flux [R Z T-1 ~> kg m-2 s-1]
+  integer :: i, j, is, ie, js, je
+
+  if (CS%floating_smb_rate == 0.0) return
+
+  is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec
+
+  if (.not.associated(fluxes%vprec)) call MOM_error(FATAL, "MOM_ice_shelf.F90, "//&
+        "balance_floating_shelf_smb: BALANCE_FLOATING_SHELF_SMB_IN_OPEN_OCEAN requires fluxes%vprec "//&
+        "to be allocated.")
+
+  ! The ice shelf's own grid is unmasked, so the ocean's land mask comes from the ocean grid.
+  bal_frac(:,:) = 0.0
+  do j=js,je ; do i=is,ie
+    bal_frac(i,j) = CS%ocn_grid%mask2dT(i,j) * max(1.0 - ISS%area_shelf_h(i,j) * G%IareaT(i,j), 0.0)
+  enddo ; enddo
+
+  balancing_area = global_area_integral(bal_frac, G, tmp_scale=1.0, area=G%areaT)
+  balancing_flux = 0.0
+  if (balancing_area > 0.0) balancing_flux = CS%floating_smb_rate / balancing_area
+  do j=js,je ; do i=is,ie
+    fluxes%vprec(i,j) = fluxes%vprec(i,j) - balancing_flux * bal_frac(i,j)
+  enddo ; enddo
+
+end subroutine balance_floating_shelf_smb
+
+!> Return the surface mass flux onto the floating part of the ice sheet [R Z L2 T-1 ~> kg s-1], in
+!! the cells where change_thickness_using_precip is about to apply it.  A cell floats where the mass
+!! of its ice is less than that of the sea water that would fill the column.  Only ocean cells count.
+!! This takes the whole flux, so it assumes that ablation does not remove all of the ice in a cell.
+function floating_shelf_smb(CS, ISS, G, US, fluxes) result(smb_rate)
+  type(ice_shelf_CS),    intent(in) :: CS  !< The ice shelf control structure
+  type(ice_shelf_state), intent(in) :: ISS !< A structure with elements that describe the ice-shelf state
+  type(ocean_grid_type), intent(in) :: G   !< The grid structure used by the ice shelf.
+  type(unit_scale_type), intent(in) :: US  !< A dimensional unit scaling type
+  type(forcing),         intent(in) :: fluxes !< A structure of surface fluxes that includes the
+                                           !! surface mass flux onto the ice
+  real :: smb_rate !< The surface mass flux onto floating ice [R Z L2 T-1 ~> kg s-1]
+
+  real, dimension(SZDI_(G),SZDJ_(G)) :: float_area !< The area of floating ice over the ocean that
+                              !! receives the surface mass flux [L2 ~> m2]
+  integer :: i, j, is, ie, js, je
+
+  is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec
+
+  if (.not.associated(fluxes%shelf_sfc_mass_flux)) call MOM_error(FATAL, "MOM_ice_shelf.F90, "//&
+        "floating_shelf_smb: BALANCE_FLOATING_SHELF_SMB_IN_OPEN_OCEAN requires "//&
+        "fluxes%shelf_sfc_mass_flux to be allocated.")
+  if ((CS%ocn_grid%isc /= G%isc) .or. (CS%ocn_grid%iec /= G%iec) .or. &
+      (CS%ocn_grid%jsc /= G%jsc) .or. (CS%ocn_grid%jec /= G%jec)) &
+    call MOM_error(FATAL, "MOM_ice_shelf.F90, floating_shelf_smb: "//&
+        "BALANCE_FLOATING_SHELF_SMB_IN_OPEN_OCEAN requires the ocean and ice shelf grids to have "//&
+        "the same compute-domain indices.")
+
+  ! The ice shelf's own grid is unmasked, so the ocean's land mask comes from the ocean grid.
+  float_area(:,:) = 0.0
+  do j=js,je ; do i=is,ie
+    if (((ISS%hmask(i,j) == 1) .or. ((ISS%hmask(i,j) == 2) .and. (ISS%h_shelf(i,j) > 0.0))) .and. &
+        (ISS%mass_shelf(i,j) < CS%Rho_ocn * max(G%bathyT(i,j) + G%Z_ref, 0.0))) &
+      float_area(i,j) = CS%ocn_grid%mask2dT(i,j) * min(ISS%area_shelf_h(i,j), G%areaT(i,j))
+  enddo ; enddo
+
+  smb_rate = global_area_integral(fluxes%shelf_sfc_mass_flux, G, tmp_scale=US%RZ_T_to_kg_m2s, &
+                                  area=float_area)
+
+end function floating_shelf_smb
 
 !> Initializes shelf model data, parameters and diagnostics
 subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init, directory, forces_in, &
@@ -2230,6 +2323,24 @@ subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init,
   call get_param(param_file, mdl, "ICE_SHELF_RC", CS%Rc, &
                  "Critical flux Richardson number for ice melt ", &
                  units="nondim", default=0.20)
+  call get_param(param_file, mdl, "BALANCE_FLOATING_SHELF_SMB_IN_OPEN_OCEAN", CS%balance_floating_smb, &
+                 "If true, remove as virtual precipitation spread uniformly over the open ocean "//&
+                 "the surface mass flux that the atmosphere adds to the floating part of the ice "//&
+                 "sheet.  Floating ice displaces its own mass of sea water, so this accumulation "//&
+                 "raises sea level as precipitation onto the ocean does; removing it treats it "//&
+                 "as a net fresh-water adjustment treats that precipitation.  Accumulation on "//&
+                 "grounded ice is left alone.  Nothing is removed unless the ice shelf dynamics "//&
+                 "are active.", default=.false.)
+  if (CS%balance_floating_smb .and. CS%constant_sea_level) call MOM_error(FATAL, &
+                 "MOM_ice_shelf.F90, initialize_ice_shelf: BALANCE_FLOATING_SHELF_SMB_IN_OPEN_OCEAN "//&
+                 "cannot be used with CONST_SEA_LEVEL, which resets the virtual precipitation.")
+  if (CS%balance_floating_smb .and. CS%balance_shelf_sea_level) call MOM_error(FATAL, &
+                 "MOM_ice_shelf.F90, initialize_ice_shelf: BALANCE_FLOATING_SHELF_SMB_IN_OPEN_OCEAN "//&
+                 "cannot be used with BALANCE_SHELF_SEA_LEVEL_IN_OPEN_OCEAN, whose displaced-mass term "//&
+                 "already removes the accumulation on floating ice.")
+  if (CS%balance_floating_smb .and. CS%rotate_index) call MOM_error(FATAL, &
+                 "MOM_ice_shelf.F90, initialize_ice_shelf: BALANCE_FLOATING_SHELF_SMB_IN_OPEN_OCEAN "//&
+                 "does not support index rotation, because it reads the unrotated ocean grid's land mask.")
   call get_param(param_file, mdl, "ICE_SHELF_USTAR_FROM_VEL_BUGFIX", CS%ustar_from_vel_bugfix, &
                  "Bug fix for ice-area weighting of squared ocean velocities "//&
                  "used to calculate friction velocity under ice shelves", default=.false.)
