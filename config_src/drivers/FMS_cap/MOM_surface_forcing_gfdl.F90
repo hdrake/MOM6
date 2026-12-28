@@ -141,6 +141,9 @@ type, public :: surface_forcing_CS ; private
                                             !! reconstructing it from the brine salt flux divided by
                                             !! ICE_SALT_CONCENTRATION.  Requires that the sea-ice
                                             !! model supply IOB%seaice_melt.
+  logical :: adjust_net_FW_include_seaice_sfc_flux !< If true, include the net water flux from the
+                                            !! atmosphere into the sea ice and snow in the net
+                                            !! fresh-water flux that is adjusted to zero.
   logical :: adjust_net_FW_exclude_seaice_melt !< If true, exclude the sea-ice melt/formation flux
                                             !! from the net-fresh-water sum that is driven to zero,
                                             !! so that the ocean's mass mirrors the sea-ice reservoir
@@ -220,6 +223,8 @@ type, public :: ice_ocean_boundary_type
                                                             !! [kg m-2 s-1].  Associated only when the
                                                             !! sea-ice model keeps this flux out of
                                                             !! lprec; see USE_SEAICE_MELT_IN_NET_FW.
+  real, pointer, dimension(:,:) :: seaice_sfc_water =>NULL() !< net mass flux of water from the atmosphere
+                                                            !! into the sea ice and snow [kg m-2 s-1]
   real, pointer, dimension(:,:) :: runoff          =>NULL() !< mass flux of liquid runoff [kg m-2 s-1]
   real, pointer, dimension(:,:) :: runoff_carbon   =>NULL() !< mass flux of carbon in liquid runoff [kg m-2 s-1]
   real, pointer, dimension(:,:) :: calving         =>NULL() !< mass flux of frozen runoff [kg m-2 s-1]
@@ -705,6 +710,11 @@ subroutine convert_IOB_to_fluxes(IOB, fluxes, index_bounds, Time, valid_time, G,
                      "sea-ice model is not supplying IOB%seaice_melt.  Set SIS2's "//&
                      "KEEP_SEAICE_MELT_SEPARATE = True, or turn USE_SEAICE_MELT_IN_NET_FW off.")
     endif ; endif
+    if (CS%adjust_net_FW_include_seaice_sfc_flux) then ; if (.not.associated(IOB%seaice_sfc_water)) then
+      call MOM_error(FATAL, "convert_IOB_to_fluxes: ADJUST_NET_FRESH_WATER_INCLUDE_SEAICE_SFC_FLUX "//&
+                     "is true but the sea-ice model is not supplying IOB%seaice_sfc_water.  Set "//&
+                     "SIS2's PASS_SEAICE_SFC_WATER_FLUX = True, or turn this option off.")
+    endif ; endif
     sign_for_net_FW_bug = 1.
     if (CS%use_net_FW_adjustment_sign_bug) sign_for_net_FW_bug = -1.
     do j=js,je ; do i=is,ie
@@ -740,6 +750,13 @@ subroutine convert_IOB_to_fluxes(IOB, fluxes, index_bounds, Time, valid_time, G,
           net_FW(i,j) = net_FW(i,j) + sign_for_net_FW_bug * G%areaT(i,j) * &
                        (kg_m2_s_conversion*IOB%salt_flux(i-i0,j-j0) / CS%ice_salt_concentration)
       endif
+      !   The water that the sea ice and snow take from the atmosphere never passes through the
+      ! ocean's surface fluxes: it reaches the ocean only as melt, which is held out of the sum
+      ! above so that the ocean's mass can follow the ice.  Including it here drives to zero the
+      ! net atmospheric input to the ocean and sea ice together, and not just to the ocean.
+      if (CS%adjust_net_FW_include_seaice_sfc_flux) &
+        net_FW(i,j) = net_FW(i,j) + G%areaT(i,j) * &
+                      ((kg_m2_s_conversion * IOB%seaice_sfc_water(i-i0,j-j0)) * G%mask2dT(i,j))
       net_FW2(i,j) = net_FW(i,j) / G%areaT(i,j)
     enddo ; enddo
 
@@ -1571,6 +1588,21 @@ subroutine surface_forcing_init(Time, G, US, param_file, diag, CS, wind_stagger)
                  "become ice and returns when it melts -- so it is the ocean + sea ice system "//&
                  "whose water is conserved, rather than the ocean's mass being held flat.  Only "//&
                  "meaningful when USE_SEAICE_MELT_IN_NET_FW is true.", default=.false.)
+  call get_param(param_file, mdl, "ADJUST_NET_FRESH_WATER_INCLUDE_SEAICE_SFC_FLUX", &
+                 CS%adjust_net_FW_include_seaice_sfc_flux, &
+                 "If true, include the net water flux from the atmosphere into the sea ice and "//&
+                 "snow (snowfall onto the ice less sublimation) in the net fresh-water sum that "//&
+                 "ADJUST_NET_FRESH_WATER_TO_ZERO drives to zero.  With the sea-ice melt held out "//&
+                 "of that sum, the sum otherwise misses this flux, which reaches the ocean only "//&
+                 "when the snow melts, and the water of the ocean and sea ice together grows.  "//&
+                 "This requires ADJUST_NET_FRESH_WATER_EXCLUDE_SEAICE_MELT, and the sea-ice "//&
+                 "model to pass the flux, i.e. SIS2's PASS_SEAICE_SFC_WATER_FLUX.", default=.false.)
+  if (CS%adjust_net_FW_include_seaice_sfc_flux .and. &
+      .not.(CS%use_seaice_melt_in_net_FW .and. CS%adjust_net_FW_exclude_seaice_melt)) &
+    call MOM_error(FATAL, "surface_forcing_init: ADJUST_NET_FRESH_WATER_INCLUDE_SEAICE_SFC_FLUX "//&
+                   "requires USE_SEAICE_MELT_IN_NET_FW and ADJUST_NET_FRESH_WATER_EXCLUDE_SEAICE_MELT "//&
+                   "to be true.  If the sea-ice melt is in the adjusted sum, the ocean's mass is "//&
+                   "already held, and adding the flux into the ice would count it twice.")
   call get_param(param_file, mdl, "ADJUST_NET_FRESH_WATER_BY_SCALING", &
                  CS%adjust_net_fresh_water_by_scaling, &
                  "If true, adjustments to net fresh water to achieve zero net are "//&
