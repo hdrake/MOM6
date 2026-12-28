@@ -200,6 +200,11 @@ type, public :: ice_shelf_CS ; private
   logical :: balance_shelf_melt          !< If true, the net water flux from the ice shelf into the ocean is
                                          !! removed as virtual precipitation spread over the open ocean, so
                                          !! the ice shelf adds no net water to the ocean.
+  logical :: balance_shelf_sea_level     !< If true, the water that the ice sheet adds to the ocean or
+                                         !! displaces in it is removed as virtual precipitation spread over
+                                         !! the open ocean, so the ice sheet does not change sea level.
+  real    :: displaced_mass_rate = 0.0   !< The rate of change over the last step of the mass of sea water
+                                         !! that the ice sheet displaces [R Z L2 T-1 ~> kg s-1].
   logical :: smb_diag                    !< If true, calculate diagnostics related to surface mass balance
   logical :: bmb_diag                    !< If true, calculate diagnostics related to basal mass balance
   real    :: min_ocean_mass_float        !< The minimum ocean mass per unit area before the ice
@@ -393,6 +398,8 @@ subroutine shelf_calc_flux(sfc_state_in, fluxes_in, Time, time_step_in, CS)
   real :: vaf0, vaf0_A, vaf0_G ! The previous volumes above floatation [Z L2 ~> m3]
                                ! for all ice sheets, Antarctica only, or Greenland only [Z L2 ~> m3]
   real :: mass_hole_start ! Mass_hole at the start of the time step [R Z L2 ~> kg]
+  real :: displaced_mass_start ! The mass of sea water that the ice sheet displaces, at the start of
+                          ! the time step [R Z L2 ~> kg]
   real :: mass_ad ! Area-integrated ice sheet mass after - before advection [R Z L2 ~> kg]
   real :: mass_anom ! Change in ice-sheet mass that cannot be accounted for by surface fluxes [R Z L2 ~> kg]
   real :: mass_stock ! Ice-sheet mass stock [R Z L2 ~> kg]
@@ -939,6 +946,7 @@ subroutine shelf_calc_flux(sfc_state_in, fluxes_in, Time, time_step_in, CS)
   ! Melting has been computed, now is time to update thickness and mass with dynamic ice shelf
   if (CS%active_shelf_dynamics) then
 
+    if (CS%balance_shelf_sea_level) displaced_mass_start = shelf_displaced_mass(CS, ISS, G, US)
     ISS%dhdt_shelf(:,:) = ISS%h_shelf(:,:)
 
     if (CS%bmb_diag .or. CS%debug_IS_stocks) dh_bdott(is:ie,js:je) = ISS%h_shelf(is:ie,js:je)
@@ -985,6 +993,9 @@ subroutine shelf_calc_flux(sfc_state_in, fluxes_in, Time, time_step_in, CS)
     enddo ; enddo
 
     call IS_dynamics_post_data(time_step, Time, CS%dCS, ISS, G)
+
+    if (CS%balance_shelf_sea_level) CS%displaced_mass_rate = &
+        (shelf_displaced_mass(CS, ISS, G, US) - displaced_mass_start) * Itime_step
 
     ! Calculate ISS%mass_hole, the time-and-area integrated surface mass flux from the land model that is not
     ! interpolated to the ice sheet (i.e. the adot*dt from land, integrated over the land grid area, minus adot*dt
@@ -1580,6 +1591,9 @@ subroutine add_shelf_flux(G, US, CS, sfc_state, fluxes, time_step)
     call MOM_forcing_chksum("After adding shelf fluxes", fluxes, G, CS%US, haloshift=0)
   endif
 
+  ! Remove the water that the ice sheet adds to the ocean or displaces in it.
+  if (CS%balance_shelf_sea_level) call balance_shelf_sea_level(CS, ISS, G, US, fluxes)
+
   ! Keep sea level constant by removing mass via a balancing flux that might be applied
   ! in the open ocean or the sponge region (via virtual precip, vprec). Apply additional
   ! salt/heat fluxes so that the resultant surface buoyancy forcing is ~ 0.
@@ -1689,6 +1703,97 @@ subroutine add_shelf_flux(G, US, CS, sfc_state, fluxes, time_step)
   endif ! constant_sea_level
 
 end subroutine add_shelf_flux
+
+!> Remove from the open ocean, as virtual precipitation, the water that the ice sheet adds to the
+!! ocean or displaces in it, so that the ice sheet does not change the mean sea level.
+!!
+!! Sea level follows the mass of the ocean plus the mass of sea water displaced by what floats in
+!! it.  Three rates therefore count, all positive when they raise sea level:
+!!  - the net water flux from the ice shelf into the ocean, basal melt less freezing;
+!!  - the calving flux, which leaves the ice sheet here and reaches the ocean as iceberg melt or
+!!    frozen runoff, so this assumes that the coupler returns it and that the ocean driver does
+!!    not offset it a second time; and
+!!  - the rate of change of the mass of sea water that the ice sheet displaces, which is zero
+!!    unless the ice shelf dynamics are active.
+!! For a moving ice sheet the three sum to the flux of ice across the grounding line plus the
+!! surface accumulation on floating ice.  The balancing flux is added to fluxes%vprec, so any
+!! other adjustment already in vprec is kept, and no other surface flux is changed.
+subroutine balance_shelf_sea_level(CS, ISS, G, US, fluxes)
+  type(ice_shelf_CS),    intent(in)    :: CS  !< The ice shelf control structure
+  type(ice_shelf_state), intent(in)    :: ISS !< A structure with elements that describe the ice-shelf state
+  type(ocean_grid_type), intent(in)    :: G   !< The grid structure used by the ice shelf.
+  type(unit_scale_type), intent(in)    :: US  !< A dimensional unit scaling type
+  type(forcing),         intent(inout) :: fluxes !< A structure of surface fluxes that may be used/updated.
+
+  real, dimension(SZDI_(G),SZDJ_(G)) :: shelf_FW_area !< The area through which the ice shelf's water
+                              !! flux enters the ocean [L2 ~> m2]
+  real, dimension(SZDI_(G),SZDJ_(G)) :: ocn_area  !< The area of each cell that is ocean [L2 ~> m2]
+  real, dimension(SZDI_(G),SZDJ_(G)) :: bal_frac  !< Fraction of the cell where the balancing flux is
+                              !! applied [nondim]
+  real :: sea_level_src       !< The rate at which the ice sheet adds water to the ocean or displaces
+                              !! it [R Z L2 T-1 ~> kg s-1]
+  real :: balancing_area      !< The total area where the balancing flux is applied [L2 ~> m2]
+  real :: balancing_flux      !< The balancing flux [R Z T-1 ~> kg m-2 s-1]
+  integer :: i, j, is, ie, js, je
+
+  is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec
+
+  if (.not.associated(fluxes%vprec)) call MOM_error(FATAL, "MOM_ice_shelf.F90, balance_shelf_sea_level: "//&
+        "BALANCE_SHELF_SEA_LEVEL_IN_OPEN_OCEAN requires fluxes%vprec to be allocated.")
+  if ((CS%ocn_grid%isc /= G%isc) .or. (CS%ocn_grid%iec /= G%iec) .or. &
+      (CS%ocn_grid%jsc /= G%jsc) .or. (CS%ocn_grid%jec /= G%jec)) &
+    call MOM_error(FATAL, "MOM_ice_shelf.F90, balance_shelf_sea_level: "//&
+        "BALANCE_SHELF_SEA_LEVEL_IN_OPEN_OCEAN requires the ocean and ice shelf grids to have the "//&
+        "same compute-domain indices.")
+
+  ! The ice shelf's own grid is unmasked, so the ocean's land mask comes from the ocean grid.  The
+  ! shelf's water flux enters the ocean only where lprec is associated, and only in ocean cells.
+  shelf_FW_area(:,:) = 0.0 ; ocn_area(:,:) = 0.0 ; bal_frac(:,:) = 0.0
+  do j=js,je ; do i=is,ie
+    if (associated(fluxes%lprec) .and. (ISS%area_shelf_h(i,j) > 0.0)) &
+      shelf_FW_area(i,j) = CS%ocn_grid%mask2dT(i,j) * min(ISS%area_shelf_h(i,j), G%areaT(i,j))
+    ocn_area(i,j) = CS%ocn_grid%mask2dT(i,j) * G%areaT(i,j)
+    bal_frac(i,j) = CS%ocn_grid%mask2dT(i,j) * max(1.0 - ISS%area_shelf_h(i,j) * G%IareaT(i,j), 0.0)
+  enddo ; enddo
+
+  ! ISS%calving is a mass flux per unit area of the cell.
+  sea_level_src = (global_area_integral(ISS%water_flux, G, tmp_scale=US%RZ_T_to_kg_m2s, area=shelf_FW_area) + &
+                   global_area_integral(ISS%calving, G, tmp_scale=US%RZ_T_to_kg_m2s, area=ocn_area)) + &
+                  CS%displaced_mass_rate
+  balancing_area = global_area_integral(bal_frac, G, tmp_scale=1.0, area=G%areaT)
+  balancing_flux = 0.0
+  if (balancing_area > 0.0) balancing_flux = sea_level_src / balancing_area
+  do j=js,je ; do i=is,ie
+    fluxes%vprec(i,j) = fluxes%vprec(i,j) - balancing_flux * bal_frac(i,j)
+  enddo ; enddo
+
+end subroutine balance_shelf_sea_level
+
+!> Return the mass of sea water that the ice sheet displaces [R Z L2 ~> kg].  Where the ice floats
+!! this is the mass of the ice, and where it is grounded it is the mass of the water that would
+!! fill the column, so it does not change when grounded ice thickens or thins, and it is
+!! continuous as a cell goes afloat.  Only ocean cells count.
+function shelf_displaced_mass(CS, ISS, G, US) result(displaced_mass)
+  type(ice_shelf_CS),    intent(in) :: CS  !< The ice shelf control structure
+  type(ice_shelf_state), intent(in) :: ISS !< A structure with elements that describe the ice-shelf state
+  type(ocean_grid_type), intent(in) :: G   !< The grid structure used by the ice shelf.
+  type(unit_scale_type), intent(in) :: US  !< A dimensional unit scaling type
+  real :: displaced_mass !< The mass of sea water that the ice sheet displaces [R Z L2 ~> kg]
+
+  real, dimension(SZDI_(G),SZDJ_(G)) :: col_mass !< The displaced mass per unit area of ice [R Z ~> kg m-2]
+  real, dimension(SZDI_(G),SZDJ_(G)) :: ice_area !< The area of ice over the ocean in each cell [L2 ~> m2]
+  integer :: i, j, is, ie, js, je
+
+  is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec
+
+  col_mass(:,:) = 0.0 ; ice_area(:,:) = 0.0
+  do j=js,je ; do i=is,ie ; if (ISS%area_shelf_h(i,j) > 0.0) then
+    ice_area(i,j) = CS%ocn_grid%mask2dT(i,j) * min(ISS%area_shelf_h(i,j), G%areaT(i,j))
+    col_mass(i,j) = min(ISS%mass_shelf(i,j), CS%Rho_ocn * max(G%bathyT(i,j) + G%Z_ref, 0.0))
+  endif ; enddo ; enddo
+  displaced_mass = global_area_integral(col_mass, G, tmp_scale=US%RZ_to_kg_m2, area=ice_area)
+
+end function shelf_displaced_mass
 
 
 !> Initializes shelf model data, parameters and diagnostics
@@ -1979,6 +2084,23 @@ subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init,
   if (CS%balance_shelf_melt .and. CS%rotate_index) call MOM_error(FATAL, &
                  "MOM_ice_shelf.F90, initialize_ice_shelf: BALANCE_SHELF_MELT_IN_OPEN_OCEAN does not "//&
                  "support index rotation, because it reads the unrotated ocean grid's land mask.")
+  call get_param(param_file, mdl, "BALANCE_SHELF_SEA_LEVEL_IN_OPEN_OCEAN", CS%balance_shelf_sea_level, &
+                 "If true, remove as virtual precipitation spread uniformly over the open ocean "//&
+                 "the water that the ice sheet adds to the ocean or displaces in it, so that the "//&
+                 "ice sheet does not change the mean sea level: the net water flux from the ice "//&
+                 "shelf (basal melt less freezing), the calving flux, and the rate of change of "//&
+                 "the mass of sea water that the ice sheet displaces, which is zero unless the "//&
+                 "ice shelf dynamics are active.  The calving flux must reach the ocean, as "//&
+                 "iceberg melt or frozen runoff, without being offset there.  This includes what "//&
+                 "BALANCE_SHELF_MELT_IN_OPEN_OCEAN removes, so set only one of them.", &
+                 default=.false.)
+  if (CS%balance_shelf_sea_level .and. (CS%balance_shelf_melt .or. CS%constant_sea_level)) &
+    call MOM_error(FATAL, "MOM_ice_shelf.F90, initialize_ice_shelf: BALANCE_SHELF_SEA_LEVEL_IN_OPEN_OCEAN "//&
+                 "also balances the ice shelf melt; do not set BALANCE_SHELF_MELT_IN_OPEN_OCEAN or "//&
+                 "CONST_SEA_LEVEL with it.")
+  if (CS%balance_shelf_sea_level .and. CS%rotate_index) call MOM_error(FATAL, &
+                 "MOM_ice_shelf.F90, initialize_ice_shelf: BALANCE_SHELF_SEA_LEVEL_IN_OPEN_OCEAN does "//&
+                 "not support index rotation, because it reads the unrotated ocean grid's land mask.")
   call get_param(param_file, mdl, "MIN_OCEAN_FLOAT_THICK", dz_ocean_min_float, &
                  "The minimum ocean thickness above which the ice shelf is considered to be "//&
                  "floating when CONST_SEA_LEVEL = True.", &
