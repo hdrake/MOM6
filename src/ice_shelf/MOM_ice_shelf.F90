@@ -195,6 +195,8 @@ type, public :: ice_shelf_CS ; private
                                          !! fluxes. It will avoid large increase in sea level.
   logical :: constant_sea_level_misomip  !< If true, constant_sea_level fluxes are applied only over
                                          !! the surface sponge cells from the ISOMIP/MISOMIP configuration
+  logical :: static_shelf_hmask_restart_bug !< If true, recover a bug that leaves the thickness mask of
+                                         !! an ice shelf without active dynamics at zero after a restart.
   logical :: balance_shelf_melt          !< If true, the net water flux from the ice shelf into the ocean is
                                          !! removed as virtual precipitation spread over the open ocean, so
                                          !! the ice shelf adds no net water to the ocean.
@@ -1727,6 +1729,8 @@ subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init,
   real :: cdrag         ! The drag coefficient at the ice-ocean interface [nondim]
   real :: drag_bg_vel   ! A background velocity used in the quadratic drag [Z T-1 ~> m s-1]
   logical :: new_sim, save_IC
+  logical :: enable_bugs  ! If true, the defaults for recently added bug-fix flags are set to
+                          ! recreate the bugs, or if false bugs are only used if actively selected.
   !This include declares and sets the variable "version".
 # include "version_variable.h"
   character(len=200) :: IC_file, inputdir  ! Input file names or paths
@@ -1944,6 +1948,24 @@ subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init,
   call get_param(param_file, mdl, "CONST_SEA_LEVEL_MISOMIP", CS%constant_sea_level_misomip, &
                  "If true, constant_sea_level fluxes are applied only over "//&
                  "the surface sponge cells from the ISOMIP/MISOMIP configuration", default=.false.)
+  call get_param(param_file, mdl, "ENABLE_BUGS_BY_DEFAULT", enable_bugs, &
+                 "If true, the defaults for certain recently added bug-fix flags are set to "//&
+                 "recreate the bugs so that the code can be moved forward without changing "//&
+                 "answers for existing configurations.  The defaults for groups of bug-fix "//&
+                 "flags are periodically changed to correct the bugs, at which point this "//&
+                 "parameter will no longer be used to set their default.  Setting this to false "//&
+                 "means that bugs are only used if they are actively selected, but it also "//&
+                 "means that answers may change when code is updated due to newly found bugs.", &
+                 default=.true., do_not_log=.true.)
+  call get_param(param_file, mdl, "STATIC_SHELF_HMASK_RESTART_BUG", CS%static_shelf_hmask_restart_bug, &
+                 "If true, recover a bug that leaves the ice shelf thickness mask at zero after a "//&
+                 "restart whenever the ice shelf dynamics are not active.  The mask is a restart "//&
+                 "field only with active dynamics, so a restarted run differs from a new run, "//&
+                 "which sets the mask from the initial thickness.  With a zero mask the frazil "//&
+                 "formed under the ice shelf is not taken out of the shelf's water flux, the "//&
+                 "thickness is not changed by melting when OVERRIDE_SHELF_MOVEMENT is true, and "//&
+                 "the diagnostics integrated over the ice sheet are zero.  If false, the mask is "//&
+                 "set from the restored ice shelf area.", default=enable_bugs)
   call get_param(param_file, mdl, "BALANCE_SHELF_MELT_IN_OPEN_OCEAN", CS%balance_shelf_melt, &
                  "If true, remove the net water flux from the ice shelf into the ocean (basal "//&
                  "melt less freezing) as virtual precipitation spread uniformly over the open "//&
@@ -2315,6 +2337,19 @@ subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init,
     ! This line calls a subroutine that reads the initial conditions from a restart file.
     call MOM_mesg("MOM_ice_shelf.F90, initialize_ice_shelf: Restoring ice shelf from file.")
     call restore_state(dirs%input_filename, dirs%restart_input_dir, Time, G, CS%restart_CSp)
+
+    ! The thickness mask is a restart field only with active ice shelf dynamics.  Otherwise set it
+    ! from the restored area, with the values that initialize_ice_thickness gives a new run: 1 for
+    ! a full cell and 2 for a partly covered one.  Halos are filled by the pass_var calls below.
+    if ((.not.CS%active_shelf_dynamics) .and. (.not.CS%static_shelf_hmask_restart_bug)) then
+      do j=G%jsc,G%jec ; do i=G%isc,G%iec
+        ISS%hmask(i,j) = 0.0
+        if (ISS%area_shelf_h(i,j) > 0.0) then
+          ISS%hmask(i,j) = 2.0
+          if (ISS%area_shelf_h(i,j) >= G%areaT(i,j)) ISS%hmask(i,j) = 1.0
+        endif
+      enddo ; enddo
+    endif
 
   endif ! .not. new_sim
 
