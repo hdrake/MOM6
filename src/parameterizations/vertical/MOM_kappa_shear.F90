@@ -762,7 +762,7 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
 
     ! Store the 2-d slices back in the 3-d arrays for restarts or interpolation back to tracer points.
     if (CS%VS_ThicknessMean) then
-      do K=1,nz+1 ; do I=IsB,IeB
+      do k=1,nz ; do I=IsB,IeB
         h_vert(I,J,k) = h_2d(I,k)
       enddo ; enddo
     endif
