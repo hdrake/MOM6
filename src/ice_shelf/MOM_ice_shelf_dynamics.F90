@@ -39,6 +39,7 @@ implicit none ; private
 #include <MOM_memory.h>
 
 public register_ice_shelf_dyn_restarts, initialize_ice_shelf_dyn, update_ice_shelf, IS_dynamics_post_data
+public update_ice_shelf_subcycled, set_ice_shelf_dyn_diagnostic_fields, IS_dynamics_post_held_data
 public ice_time_step_CFL, ice_shelf_dyn_end, change_in_draft, write_ice_shelf_energy
 public shelf_advance_front, ice_shelf_min_thickness_calve, calve_to_mask, volume_above_floatation
 public masked_var_grounded, find_under_ice_column
@@ -587,7 +588,8 @@ subroutine initialize_ice_shelf_dyn(param_file, Time, ISS, CS, G, US, diag, new_
       "GROUNDING_LINE_INTERP_SUBGRID_N must be a positive integer if GL regularization is used")
     call get_param(param_file, mdl, "ICE_SHELF_CFL_FACTOR", CS%CFL_factor, &
                  "A factor used to limit timestep as CFL_FACTOR * min (\Delta x / u). "//&
-                 "This is only used with an ice-only model.", units="nondim", default=0.25)
+                 "This is only used with an ice-only model, or to set the ice dynamics sub-steps "//&
+                 "when ICE_SHELF_COUPLING_INTERVAL is positive.", units="nondim", default=0.25)
   endif
   call get_param(param_file, mdl, "RHO_0", CS%density_ocean_avg, &
                  "avg ocean density used in floatation cond", &
@@ -1131,7 +1133,7 @@ end function ice_time_step_CFL
 !> This subroutine updates the ice shelf velocities, mass, stresses and properties due to the
 !! ice shelf dynamics.
 subroutine update_ice_shelf(CS, ISS, G, US, time_step, Time, calve_ice_shelf_bergs, &
-                            ocean_mass, coupled_grounding, must_update_vel)
+                            ocean_mass, coupled_grounding, must_update_vel, diag_time_step)
   type(ice_shelf_dyn_CS), intent(inout) :: CS !< The ice shelf dynamics control structure
   type(ice_shelf_state),  intent(inout) :: ISS !< A structure with elements that describe
                                               !! the ice-shelf state
@@ -1147,6 +1149,9 @@ subroutine update_ice_shelf(CS, ISS, G, US, time_step, Time, calve_ice_shelf_ber
   logical,      optional, intent(in)    :: coupled_grounding !< If true, the grounding line is
                                               !! determined by coupled ice-ocean dynamics
   logical,      optional, intent(in)    :: must_update_vel !< Always update the ice velocities if true.
+  real,         optional, intent(in)    :: diag_time_step !< The time over which the ice mass fluxes
+                                              !! of this step are averaged for the diagnostics, if it
+                                              !! is not time_step [T ~> s]
   integer :: iters
   logical :: update_ice_vel, coupled_GL
 
@@ -1157,7 +1162,7 @@ subroutine update_ice_shelf(CS, ISS, G, US, time_step, Time, calve_ice_shelf_ber
   if (present(ocean_mass) .and. present(coupled_grounding)) coupled_GL = coupled_grounding
 !
   if (CS%advect_shelf) then
-    call ice_shelf_advect(CS, ISS, G, time_step, Time, calve_ice_shelf_bergs)
+    call ice_shelf_advect(CS, ISS, G, time_step, Time, calve_ice_shelf_bergs, diag_time_step)
     if (CS%alternate_first_direction_IS) then
       CS%first_direction_IS = modulo(CS%first_direction_IS+1,2)
       CS%first_dir_restart_IS = real(CS%first_direction_IS)
@@ -1181,6 +1186,177 @@ subroutine update_ice_shelf(CS, ISS, G, US, time_step, Time, calve_ice_shelf_ber
 ! call ice_shelf_temp(CS, ISS, G, US, time_step, ISS%water_flux, Time)
 
 end subroutine update_ice_shelf
+
+!> This subroutine advances the ice shelf dynamics over an interval that may span many coupling time
+!! steps, by calling update_ice_shelf for a series of sub-steps.  Each sub-step is the longest that
+!! the advective CFL limit for the present ice velocities allows, but it is never shorter than
+!! min_time_step and it never overshoots the end of the interval.  The ice velocities are always
+!! updated on the last sub-step, so that they are consistent with the final geometry and so that no
+!! time is left on the velocity update clock, which is not saved in restart files.  If the interval
+!! is no longer than min_time_step, this is exactly a single call to update_ice_shelf.
+!!
+!! Where the ice flux through a static ice front is converted to icebergs, the calving flux is left
+!! as its average over the whole interval, and the calving heat flux as the sum over the sub-steps
+!! scaled by the ratio of min_time_step to the interval, which is the average that it would have had
+!! over steps of length min_time_step.
+!!
+!! The ice mass fluxes through the cell faces are posted by every sub-step with an averaging time that
+!! is its share of min_time_step, so that together the sub-steps fill one step of length min_time_step
+!! with the mass that crossed each face during the whole interval.  With IS_dynamics_post_held_data
+!! called on the steps on which the ice sheet is not advanced, their time average over any period is
+!! then the mass that crossed each face in that period divided by its length.
+subroutine update_ice_shelf_subcycled(CS, ISS, G, US, time_interval, min_time_step, Time, &
+                                      calve_ice_shelf_bergs, ocean_mass, coupled_grounding)
+  type(ice_shelf_dyn_CS), intent(inout) :: CS !< The ice shelf dynamics control structure
+  type(ice_shelf_state),  intent(inout) :: ISS !< A structure with elements that describe
+                                              !! the ice-shelf state
+  type(ocean_grid_type),  intent(inout) :: G  !< The grid structure used by the ice shelf.
+  type(unit_scale_type),  intent(in)    :: US !< A structure containing unit conversion factors
+  real,                   intent(in)    :: time_interval !< The time over which to advance the ice
+                                              !! shelf dynamics [T ~> s]
+  real,                   intent(in)    :: min_time_step !< The shortest sub-step to take unless it
+                                              !! would overshoot the end of the interval, usually
+                                              !! the coupling time step [T ~> s]
+  type(time_type),        intent(in)    :: Time !< The current model time
+  logical,                intent(in)    :: calve_ice_shelf_bergs !< To convert ice flux through front
+                                                                 !! to bergs
+  real, dimension(SZDI_(G),SZDJ_(G)), &
+                optional, intent(in)    :: ocean_mass !< If present this is the mass per unit area
+                                              !! of the ocean [R Z ~> kg m-2].
+  logical,      optional, intent(in)    :: coupled_grounding !< If true, the grounding line is
+                                              !! determined by coupled ice-ocean dynamics
+
+  ! Local variables
+  real, dimension(SZDI_(G),SZDJ_(G)) :: calving_sum      ! The time integrated calving mass per unit
+                                                         ! cell area [R Z ~> kg m-2]
+  real, dimension(SZDI_(G),SZDJ_(G)) :: calving_hflx_sum ! The sum over the sub-steps of the calving heat
+                                                         ! flux [Q R Z T-1 ~> W m-2]
+  real :: remaining_time  ! The time that is left in this interval [T ~> s]
+  real :: dt_sub          ! The length of a sub-step [T ~> s]
+  real :: I_time_interval ! The inverse of the interval [T-1 ~> s-1]
+  logical :: sum_calving  ! If true, the calving fluxes are reset on every sub-step and must be summed.
+  logical :: last_step    ! True on the last sub-step of the interval
+  integer :: i, j
+
+  if (time_interval <= min_time_step) then
+    call update_ice_shelf(CS, ISS, G, US, time_interval, Time, calve_ice_shelf_bergs, &
+                          ocean_mass, coupled_grounding)
+    return
+  endif
+
+  sum_calving = (calve_ice_shelf_bergs .and. .not.CS%moving_shelf_front)
+  if (sum_calving) then
+    calving_sum(:,:) = 0.0 ; calving_hflx_sum(:,:) = 0.0
+  endif
+
+  I_time_interval = 1.0 / time_interval
+  remaining_time = time_interval
+  do while (remaining_time > 0.0)
+    dt_sub = min(remaining_time, max(min_time_step, ice_time_step_CFL(CS, ISS, G)))
+    remaining_time = remaining_time - dt_sub
+    last_step = (remaining_time <= 0.0)
+
+    call update_ice_shelf(CS, ISS, G, US, dt_sub, Time, calve_ice_shelf_bergs, &
+                          ocean_mass, coupled_grounding, must_update_vel=last_step, &
+                          diag_time_step=dt_sub*(min_time_step*I_time_interval))
+
+    if (sum_calving) then
+      do j=G%jsc,G%jec ; do i=G%isc,G%iec
+        calving_sum(i,j) = calving_sum(i,j) + (dt_sub * ISS%calving(i,j))
+        calving_hflx_sum(i,j) = calving_hflx_sum(i,j) + ISS%calving_hflx(i,j)
+      enddo ; enddo
+    endif
+  enddo ! sub-steps of the interval
+
+  if (sum_calving) then
+    do j=G%jsc,G%jec ; do i=G%isc,G%iec
+      ISS%calving(i,j) = calving_sum(i,j) * I_time_interval
+      ISS%calving_hflx(i,j) = calving_hflx_sum(i,j) * (min_time_step * I_time_interval)
+    enddo ; enddo
+  endif
+
+end subroutine update_ice_shelf_subcycled
+
+!> Set the fields that an ice velocity solve leaves behind for the diagnostics, from the ice sheet
+!! geometry and the ice velocities as they stand: the cells that contain the grounding line, the
+!! driving stress, the surface slopes and the ice viscosity.  Nothing is solved for, and neither the
+!! ice velocities nor any field that is saved in a restart file is changed, so this does not change
+!! the solution.  It is for the start of a run whose first velocity solve may be a long time away,
+!! and it gives what a velocity solve would have left if the velocities are those of the last solve
+!! and the ice sheet geometry has not changed since.
+subroutine set_ice_shelf_dyn_diagnostic_fields(CS, ISS, G, US)
+  type(ice_shelf_dyn_CS), intent(inout) :: CS  !< The ice shelf dynamics control structure
+  type(ice_shelf_state),  intent(in)    :: ISS !< A structure with elements that describe
+                                               !! the ice-shelf state
+  type(ocean_grid_type),  intent(inout) :: G   !< The grid structure used by the ice shelf.
+  type(unit_scale_type),  intent(in)    :: US  !< A structure containing unit conversion factors
+
+  ! Local variables
+  real, dimension(SZDIB_(G),SZDJB_(G)) :: H_node ! Ice shelf thickness at corners [Z ~> m].
+  real, dimension(SZDI_(G),SZDJ_(G)) :: ground_frac_in ! The fraction of each cell that is grounded,
+                                                 ! as it is on entry [nondim]
+  integer :: i, j
+
+  CS%float_cond(:,:) = 0.0 ; H_node(:,:) = 0.0
+  if (CS%GL_regularize) then
+    call find_grounding_line_cells(CS, ISS, G, H_node)
+    call pass_var(CS%float_cond, G%Domain)
+  endif
+
+  ! A velocity solve finds the driving stress before it marks the cells that contain the grounding
+  ! line as grounded, when the grounded fraction of a cell depends only on whether its ice floats.
+  ! Use that grounded fraction for the driving stress here as well, and then restore the one that
+  ! this was called with.
+  if (.not.CS%GL_couple) then
+    do j=G%jsd,G%jed ; do i=G%isd,G%ied
+      ground_frac_in(i,j) = CS%ground_frac(i,j)
+      CS%ground_frac(i,j) = 0.0
+      if (CS%rhoi_rhow * max(ISS%h_shelf(i,j),CS%min_h_shelf) - CS%bed_elev(i,j) > 0) CS%ground_frac(i,j) = 1.0
+    enddo ; enddo
+  endif
+
+  CS%taudx_shelf(:,:) = 0.0 ; CS%taudy_shelf(:,:) = 0.0
+  call calc_shelf_driving_stress(CS, ISS, G, US, CS%taudx_shelf, CS%taudy_shelf, CS%OD_av)
+
+  if (.not.CS%GL_couple) then
+    do j=G%jsd,G%jed ; do i=G%isd,G%ied
+      CS%ground_frac(i,j) = ground_frac_in(i,j)
+    enddo ; enddo
+  endif
+
+  call calc_shelf_visc(CS, ISS, G, US, CS%u_shelf, CS%v_shelf)
+  call pass_var(CS%ice_visc, G%domain)
+
+end subroutine set_ice_shelf_dyn_diagnostic_fields
+
+!> Post the diagnostics that are otherwise posted only when the ice sheet is advanced, for a time step
+!! during which its geometry is held.  No ice crosses a cell face in such a step, so the ice mass
+!! fluxes through the cell faces are zero.  Posting them keeps their time averages those of the whole
+!! time and leaves no output period without data, however long the ice sheet is held.
+subroutine IS_dynamics_post_held_data(time_step, Time, CS, G)
+  real,                   intent(in)    :: time_step !< Length of time for post data averaging [T ~> s].
+  type(time_type),        intent(in)    :: Time !< The current model time
+  type(ice_shelf_dyn_CS), intent(inout) :: CS !< The ice shelf dynamics control structure
+  type(ocean_grid_type),  intent(in)    :: G  !< The grid structure used by the ice shelf.
+
+  ! Local variables
+  real, dimension(SZDIB_(G),SZDJ_(G))  :: um_face ! The zonal ice mass flux [R Z L2 T-1 ~> kg s-1]
+  real, dimension(SZDI_(G),SZDJB_(G))  :: vm_face ! The meridional ice mass flux [R Z L2 T-1 ~> kg s-1]
+
+  if ((CS%id_um_shelf_face <= 0) .and. (CS%id_vm_shelf_face <= 0)) return
+
+  call enable_averages(time_step, Time, CS%diag)
+  if (CS%id_um_shelf_face > 0) then
+    um_face(:,:) = 0.0
+    call post_data(CS%id_um_shelf_face, um_face, CS%diag)
+  endif
+  if (CS%id_vm_shelf_face > 0) then
+    vm_face(:,:) = 0.0
+    call post_data(CS%id_vm_shelf_face, vm_face, CS%diag)
+  endif
+  call disable_averaging(CS%diag)
+
+end subroutine IS_dynamics_post_held_data
 
 subroutine volume_above_floatation(CS, G, ISS, vaf, hemisphere)
   type(ice_shelf_dyn_CS), intent(in) :: CS !< The ice shelf dynamics control structure
@@ -1490,7 +1666,7 @@ end subroutine write_ice_shelf_energy
 !> This subroutine takes the velocity (on the Bgrid) and timesteps h_t = - div (uh) once.
 !! Additionally, it will update the volume of ice in partially-filled cells, and update
 !! hmask accordingly
-subroutine ice_shelf_advect(CS, ISS, G, time_step, Time, calve_ice_shelf_bergs)
+subroutine ice_shelf_advect(CS, ISS, G, time_step, Time, calve_ice_shelf_bergs, diag_time_step)
   type(ice_shelf_dyn_CS), intent(inout) :: CS !< The ice shelf dynamics control structure
   type(ice_shelf_state),  intent(inout) :: ISS !< A structure with elements that describe
                                                !! the ice-shelf state
@@ -1499,6 +1675,11 @@ subroutine ice_shelf_advect(CS, ISS, G, time_step, Time, calve_ice_shelf_bergs)
   type(time_type),        intent(in)    :: Time !< The current model time
   logical,                intent(in)    :: calve_ice_shelf_bergs !< If true, track ice shelf flux through a
                                                !! static ice shelf, so that it can be converted into icebergs
+  real,         optional, intent(in)    :: diag_time_step !< The time over which the ice mass fluxes of
+                                               !! this step are averaged for the diagnostics, if it is
+                                               !! not time_step [T ~> s].  The posted fluxes are the
+                                               !! ice mass that crossed each face during this step
+                                               !! divided by this time.
 
 ! 3/8/11 DNG
 !
@@ -1526,7 +1707,9 @@ subroutine ice_shelf_advect(CS, ISS, G, time_step, Time, calve_ice_shelf_bergs)
   real, dimension(SZDI_(G),SZDJB_(G))  :: vh_ice  ! The accumulated meridional ice volume flux [Z L2 ~> m3]
   real, dimension(SZDIB_(G),SZDJ_(G))  :: um_face ! The zonal ice mass flux [R Z L2 T-1 ~> kg s-1]
   real, dimension(SZDI_(G),SZDJB_(G))  :: vm_face ! The meridional ice mass flux [R Z L2 T-1 ~> kg s-1]
-  real    :: I_time_step   ! The inverse of the time step [T-1 ~> s-1]
+  real    :: dt_diag       ! The time over which the posted ice mass fluxes are averaged [T ~> s]
+  real    :: I_time_step   ! The inverse of the time over which the posted ice mass fluxes are
+                           ! averaged [T-1 ~> s-1]
   real    :: time_int_prev ! The averaging interval in use before the ice mass fluxes
                            ! are posted, to be restored afterward [s]
   logical :: ave_prev      ! True if diagnostic averaging was already enabled by the caller
@@ -1585,10 +1768,13 @@ subroutine ice_shelf_advect(CS, ISS, G, time_step, Time, calve_ice_shelf_bergs)
   ! Averaging is enabled around these posts because nothing else has enabled it at this point
   ! in the ice shelf time step, and the accumulation weight has to be this step's time_step
   ! for the time average to be correct when several advective steps occur between outputs.
+  ! When this step is one of several that advance the ice sheet across a time during most of
+  ! which it was held, the caller gives the share of the model time that this step fills.
   if ((CS%id_um_shelf_face > 0) .or. (CS%id_vm_shelf_face > 0)) then
     ave_prev = query_averaging_enabled(CS%diag, time_int=time_int_prev, time_end=time_end_prev)
-    call enable_averages(time_step, Time, CS%diag)
-    I_time_step = 1.0 / time_step
+    dt_diag = time_step ; if (present(diag_time_step)) dt_diag = diag_time_step
+    call enable_averages(dt_diag, Time, CS%diag)
+    I_time_step = 1.0 / dt_diag
     if (CS%id_um_shelf_face > 0) then
       do j=jsd,jed ; do I=G%IsdB,G%IedB
         um_face(I,j) = (uh_ice(I,j) * CS%density_ice) * I_time_step
@@ -1679,7 +1865,7 @@ subroutine ice_shelf_solve_outer(CS, ISS, G, US, u_shlf, v_shlf, taudx, taudy, i
   logical :: converged ! Indicates nonlinear convergence
   logical :: calc_Au_for_convergence ! Used for convergence criteria than need a CG_action
   character(len=160) :: mesg  ! The text of an error message
-  integer :: conv_flag, i, j, k,l, iter, nodefloat
+  integer :: conv_flag, i, j, iter
   integer :: Isdq, Iedq, Jsdq, Jedq, isd, ied, jsd, jed
   integer :: Iscq, Iecq, Jscq, Jecq, isc, iec, jsc, jec
   real    :: err_max, err_tempu, err_tempv, err_init ! Errors in [R L3 Z T-2 ~> kg m s-2] or [L T-1 ~> m s-1]
@@ -1742,22 +1928,7 @@ subroutine ice_shelf_solve_outer(CS, ISS, G, US, u_shlf, v_shlf, taudx, taudy, i
   ! need to make this conditional on GL interp
   if (CS%GL_regularize) then
 
-    call interpolate_H_to_B(G, ISS%h_shelf, ISS%hmask, H_node, CS%min_h_shelf)
-
-    do j=G%jsc,G%jec ; do i=G%isc,G%iec
-      nodefloat = 0
-
-      do l=0,1 ; do k=0,1
-        if ((ISS%hmask(i,j) == 1 .or. ISS%hmask(i,j)==3) .and. &
-            (CS%rhoi_rhow * H_node(i-1+k,j-1+l) - CS%bed_elev(i,j) <= 0)) then
-          nodefloat = nodefloat + 1
-        endif
-      enddo ; enddo
-      if ((nodefloat > 0) .and. (nodefloat < 4)) then
-        CS%float_cond(i,j) = 1.0
-        !CS%ground_frac(i,j) = 1.0
-      endif
-    enddo ; enddo
+    call find_grounding_line_cells(CS, ISS, G, H_node)
 
     call pass_var(CS%float_cond, G%Domain, complete=.false.)
 
@@ -2080,6 +2251,40 @@ subroutine ice_shelf_solve_outer(CS, ISS, G, US, u_shlf, v_shlf, taudx, taudy, i
   call MOM_mesg(mesg)
 
 end subroutine ice_shelf_solve_outer
+
+!> Interpolate the ice thickness to the cell corners, and set float_cond to 1 in the cells that contain
+!! the grounding line.  These are the ice-covered cells with some corners floating and some grounded,
+!! where the flotation condition is estimated by assuming that the topography is constant in a cell
+!! and that the ice thickness is bilinear in it, so that the ice floats where rho_i/rho_w * H_node - D
+!! is negative.  float_cond is not changed in any other cell, and its halos are not updated.
+subroutine find_grounding_line_cells(CS, ISS, G, H_node)
+  type(ice_shelf_dyn_CS), intent(inout) :: CS  !< The ice shelf dynamics control structure
+  type(ice_shelf_state),  intent(in)    :: ISS !< A structure with elements that describe
+                                               !! the ice-shelf state
+  type(ocean_grid_type),  intent(inout) :: G   !< The grid structure used by the ice shelf.
+  real, dimension(SZDIB_(G),SZDJB_(G)), &
+                          intent(inout) :: H_node !< The ice shelf thickness at nodal (corner)
+                                               !! points [Z ~> m].
+
+  integer :: i, j, k, l, nodefloat
+
+  call interpolate_H_to_B(G, ISS%h_shelf, ISS%hmask, H_node, CS%min_h_shelf)
+
+  do j=G%jsc,G%jec ; do i=G%isc,G%iec
+    nodefloat = 0
+
+    do l=0,1 ; do k=0,1
+      if ((ISS%hmask(i,j) == 1 .or. ISS%hmask(i,j)==3) .and. &
+          (CS%rhoi_rhow * H_node(i-1+k,j-1+l) - CS%bed_elev(i,j) <= 0)) then
+        nodefloat = nodefloat + 1
+      endif
+    enddo ; enddo
+    if ((nodefloat > 0) .and. (nodefloat < 4)) then
+      CS%float_cond(i,j) = 1.0
+    endif
+  enddo ; enddo
+
+end subroutine find_grounding_line_cells
 
 !> Unified inner linear solver for ice shelf velocity.
 !! Performs shared setup (RHS, preconditioner, initial matrix-vector product),

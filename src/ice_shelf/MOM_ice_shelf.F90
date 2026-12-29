@@ -42,6 +42,7 @@ use MOM_io, only : slasher, fieldtype, vardesc, var_desc
 use MOM_io, only : close_file, SINGLE_FILE, MULTIPLE
 use MOM_restart, only : register_restart_field, save_restart
 use MOM_restart, only : restart_init, restore_state, MOM_restart_CS, register_restart_pair
+use MOM_restart, only : query_initialized
 use MOM_time_manager, only : time_type, time_to_real, real_to_time, operator(>), operator(-)
 use MOM_transcribe_grid, only : copy_dyngrid_to_MOM_grid, copy_MOM_grid_to_dyngrid
 use MOM_transcribe_grid, only : rotate_dyngrid
@@ -55,6 +56,8 @@ use MOM_get_input, only : directories, Get_MOM_input
 use MOM_EOS, only : calculate_density, calculate_density_derivs, calculate_TFreeze, EOS_domain
 use MOM_EOS, only : EOS_type, EOS_init
 use MOM_ice_shelf_dynamics, only : ice_shelf_dyn_CS, update_ice_shelf, write_ice_shelf_energy
+use MOM_ice_shelf_dynamics, only : update_ice_shelf_subcycled, set_ice_shelf_dyn_diagnostic_fields
+use MOM_ice_shelf_dynamics, only : IS_dynamics_post_held_data
 use MOM_ice_shelf_dynamics, only : register_ice_shelf_dyn_restarts, initialize_ice_shelf_dyn
 use MOM_ice_shelf_dynamics, only : ice_shelf_min_thickness_calve, change_in_draft
 use MOM_ice_shelf_dynamics, only : ice_time_step_CFL, ice_shelf_dyn_end, IS_dynamics_post_data
@@ -211,6 +214,22 @@ type, public :: ice_shelf_CS ; private
                                          !! virtual precipitation spread over the open ocean.
   real    :: floating_smb_rate = 0.0     !< The surface mass flux onto floating ice that was applied to the
                                          !! ice thickness in the last step [R Z L2 T-1 ~> kg s-1].
+  real    :: coupling_interval = 0.0     !< The interval between the updates of the ice sheet geometry that
+                                         !! the ocean sees, or 0 to update it every coupling time step [T ~> s].
+  real    :: elapsed_coupling_time = 0.0 !< The time since the ice sheet geometry was last updated [T ~> s].
+  real    :: floating_smb_removed = 0.0  !< The surface mass flux onto floating ice that has been removed from
+                                         !! the open ocean since the ice sheet geometry was last updated, but
+                                         !! that has not yet been applied to the ice thickness [R Z L2 ~> kg].
+  logical :: calving_from_one_step = .false. !< If true, this run has a coupling interval and did not start
+                                         !! from the restart file of a run with one, so the calving flux that
+                                         !! it started with delivers the ice that was lost in a single
+                                         !! coupling time step, and it must not be held for a whole interval.
+  real, allocatable :: melt_accum(:,:)   !< The net basal melt, per unit area of ice, that has been passed to
+                                         !! the ocean since the ice sheet geometry was last updated, but that
+                                         !! has not yet been taken from the ice thickness [R Z ~> kg m-2].
+  real, allocatable :: sfc_accum(:,:)    !< The surface mass flux that has accumulated since the ice sheet
+                                         !! geometry was last updated, but that has not yet been applied to
+                                         !! the ice thickness [R Z ~> kg m-2].
   real    :: min_ocean_mass_float        !< The minimum ocean mass per unit area before the ice
                                          !! shelf is considered to float when constant_sea_level
                                          !! is used [R Z ~> kg m-2]
@@ -317,7 +336,11 @@ subroutine shelf_calc_flux(sfc_state_in, fluxes_in, Time, time_step_in, CS)
     dh_bdott, & !< Basal melt/accumulation over a time step, used for diagnostics [Z ~> m]
     dh_adott, & !< Surface melt/accumulation over a time step, used for diagnostics [Z ~> m]
     mass_start, &  !< Mass per unit area of ice sheet at start of time step [R Z ~> kg m-2]
-    mass_ba !< Mass before advection [R Z ~> kg m-2]
+    mass_ba, &  !< Mass before advection [R Z ~> kg m-2]
+    dh_b_prior, & !< Change in thickness due to the basal melt that was accumulated over the
+                  !! previous time steps since the last update of the ice sheet geometry [Z ~> m]
+    dh_a_prior    !< Change in thickness due to the surface mass flux that was accumulated over the
+                  !! previous time steps since the last update of the ice sheet geometry [Z ~> m]
   real, dimension(SZDI_(CS%grid),SZDJ_(CS%grid)) :: &
     mass_flux  !< Total mass flux of freshwater across the ice-ocean interface. [R Z L2 T-1 ~> kg s-1]
   real, dimension(SZDI_(CS%grid),SZDJ_(CS%grid)) :: &
@@ -326,6 +349,13 @@ subroutine shelf_calc_flux(sfc_state_in, fluxes_in, Time, time_step_in, CS)
                !! This is computed as part of the ISOMIP diagnostics.
   real :: time_step !< Length of time over which these fluxes will be applied [T ~> s].
   real :: Itime_step !< Inverse of the length of time over which these fluxes will be applied [T-1 ~> s-1]
+  real :: time_adv   !< The length of time over which the ice sheet geometry is advanced in this call [T ~> s]
+  real :: calving_time !< The length of time for which the present calving flux has to be applied to
+                     !! give the mass that the ice sheet lost to calving in this call [T ~> s]
+  real :: stock_time !< The length of time for which the present calving flux will still be applied
+                     !! to deliver ice mass that the ice sheet has already lost [T ~> s]
+  real :: smb_prior  !< The surface mass flux accumulated over the previous time steps since the last update
+                     !! of the ice sheet geometry that is applied to floating ice [R Z L2 ~> kg]
   real :: VK       !< Von Karman's constant [nondim]
   real :: ZETA_N   !< This is the stability constant xi_N = 0.052 from Holland & Jenkins '99
                    !! divided by the von Karman constant VK. Was 1/8. [nondim]
@@ -395,8 +425,13 @@ subroutine shelf_calc_flux(sfc_state_in, fluxes_in, Time, time_step_in, CS)
   logical :: coupled_GL     ! If true, the grounding line position is determined based on
                             ! coupled ice-ocean dynamics.
   logical :: add_frazil ! If true, allow frazil formation to modify ice-shelf water flux
+  logical :: update_geom ! If true, the ice sheet geometry is updated in this call.
+  logical :: have_prior  ! If true, melt and surface mass fluxes from previous time steps have been
+                         ! accumulated and are still to be applied to the ice thickness.
+  integer :: n_cpl       ! The number of coupling time steps in the ice sheet coupling interval
   real, parameter :: c2_3 = 2.0/3.0 ! Two thirds [nondim]
   character(len=320) :: mesg  ! The text of an error message
+  character(len=32)  :: mesg_dt ! The coupling time step in an error message
   integer, dimension(2) :: EOSdom ! The i-computational domain for the equation of state
   integer :: i, j, is, ie, js, je, ied, jed, it1, it3
   real :: vaf0, vaf0_A, vaf0_G ! The previous volumes above floatation [Z L2 ~> m3]
@@ -417,6 +452,17 @@ subroutine shelf_calc_flux(sfc_state_in, fluxes_in, Time, time_step_in, CS)
   ISS => CS%ISS
   time_step = time_step_in
   Itime_step = 1./time_step
+
+  if (CS%coupling_interval > 0.0) then
+    n_cpl = nint(CS%coupling_interval / time_step)
+    if ((n_cpl < 1) .or. (real(n_cpl)*time_step /= CS%coupling_interval)) then
+      write(mesg,'(ES16.9)') US%T_to_s*CS%coupling_interval
+      write(mesg_dt,'(ES16.9)') US%T_to_s*time_step
+      call MOM_error(FATAL, "MOM_ice_shelf.F90, shelf_calc_flux: ICE_SHELF_COUPLING_INTERVAL = "//&
+                     trim(adjustl(mesg))//" s is not a whole multiple of the coupling time step of "//&
+                     trim(adjustl(mesg_dt))//" s.")
+    endif
+  endif
 
   dh_adott(:,:)=0.0 ; dh_bdott(:,:)=0.0
   mass_hole_start=ISS%mass_hole
@@ -947,15 +993,36 @@ subroutine shelf_calc_flux(sfc_state_in, fluxes_in, Time, time_step_in, CS)
     endif
   endif
 
+  ! Determine whether the ice sheet geometry that the ocean sees is updated in this call, and if so
+  ! the length of time over which the ice sheet is advanced.  Without a coupling interval it is
+  ! updated in every call.
+  update_geom = .true. ; have_prior = .false. ; time_adv = time_step
+  if (CS%coupling_interval > 0.0) then
+    have_prior = (CS%elapsed_coupling_time > 0.0)
+    CS%elapsed_coupling_time = CS%elapsed_coupling_time + time_step
+    update_geom = (CS%elapsed_coupling_time >= CS%coupling_interval)
+    if (update_geom) then
+      time_adv = CS%elapsed_coupling_time
+      CS%elapsed_coupling_time = 0.0
+    endif
+  endif
+
   ! Melting has been computed, now is time to update thickness and mass with dynamic ice shelf
-  if (CS%active_shelf_dynamics) then
+  if (CS%active_shelf_dynamics .and. update_geom) then
 
     if (CS%balance_shelf_sea_level) displaced_mass_start = shelf_displaced_mass(CS, ISS, G, US)
     ISS%dhdt_shelf(:,:) = ISS%h_shelf(:,:)
 
+    ! Apply the melt and the surface mass flux that were accumulated while the geometry was held.
+    ! Those of this time step are applied next, exactly as they are without a coupling interval.
+    if (have_prior) &
+      call apply_accumulated_thickness_change(CS, ISS, G, US, fluxes, dh_b_prior, dh_a_prior, smb_prior)
+
     if (CS%bmb_diag .or. CS%debug_IS_stocks) dh_bdott(is:ie,js:je) = ISS%h_shelf(is:ie,js:je)
     call change_thickness_using_melt(CS, ISS, G, US, time_step, fluxes)
     if (CS%bmb_diag .or. CS%debug_IS_stocks) dh_bdott(is:ie,js:je) = ISS%h_shelf(is:ie,js:je) - dh_bdott(is:ie,js:je)
+    if (have_prior .and. (CS%bmb_diag .or. CS%debug_IS_stocks)) &
+      dh_bdott(is:ie,js:je) = dh_bdott(is:ie,js:je) + dh_b_prior(is:ie,js:je)
 
     if (CS%debug) then
       call hchksum(ISS%h_shelf, "h_shelf after change thickness using melt", G%HI, haloshift=0, unscale=US%Z_to_m)
@@ -967,6 +1034,16 @@ subroutine shelf_calc_flux(sfc_state_in, fluxes_in, Time, time_step_in, CS)
     if (CS%balance_floating_smb) CS%floating_smb_rate = floating_shelf_smb(CS, ISS, G, US, fluxes)
     call change_thickness_using_precip(CS, ISS, G, US, fluxes, time_step, Time)
     dh_adott(is:ie,js:je) = ISS%h_shelf(is:ie,js:je) - dh_adott(is:ie,js:je)
+    if (have_prior) then
+      dh_adott(is:ie,js:je) = dh_adott(is:ie,js:je) + dh_a_prior(is:ie,js:je)
+      if (CS%balance_floating_smb) then
+        ! Correct the flux that is removed from the open ocean in this time step for the difference
+        ! between what was applied to floating ice and what has already been removed for it, so
+        ! that over the whole interval the ocean loses exactly what is applied to floating ice.
+        CS%floating_smb_rate = CS%floating_smb_rate + (smb_prior - CS%floating_smb_removed) * Itime_step
+        CS%floating_smb_removed = 0.0
+      endif
+    endif
 
     if (CS%debug) then
       call hchksum(ISS%h_shelf, "h_shelf after change thickness using surf acc", G%HI, haloshift=0, unscale=US%Z_to_m)
@@ -980,15 +1057,22 @@ subroutine shelf_calc_flux(sfc_state_in, fluxes_in, Time, time_step_in, CS)
     if (CS%calculate_mass_hole) mass_ba = ISS%mass_shelf ! Mass prior to advection
 
     ! advect the ice shelf, advance the front, and do calving
-    call update_ice_shelf(CS%dCS, ISS, G, US, time_step, Time, CS%calve_ice_shelf_bergs, &
-                          sfc_state%ocean_mass, coupled_GL)
+    if (CS%coupling_interval > 0.0) then
+      ! Advance the ice sheet over the whole time since the last update, in sub-steps that are no
+      ! shorter than the coupling time step.
+      call update_ice_shelf_subcycled(CS%dCS, ISS, G, US, time_adv, time_step, Time, &
+                                      CS%calve_ice_shelf_bergs, sfc_state%ocean_mass, coupled_GL)
+    else
+      call update_ice_shelf(CS%dCS, ISS, G, US, time_step, Time, CS%calve_ice_shelf_bergs, &
+                            sfc_state%ocean_mass, coupled_GL)
+    endif
 
     if (CS%calculate_mass_hole) then
       ! Mass is not conserved over the ice sheet advection step if there is a boundary condition set for
       ! thickness (where ISS%hmask==3) or flux. To ensure conservation, we subtract
       ! mass_ad = mass after advection - mass before advection from ISS%mass_hole
       mass_ad = integrate_over_ice_sheet_area(G, ISS, ISS%mass_shelf-mass_ba, unscale=US%RZ_to_kg_m2) + &
-                reproducing_sum(time_step*ISS%calving(is:ie,js:je)*G%areaT(is:ie,js:je),unscale=G%US%RZL2_to_kg)
+                reproducing_sum(time_adv*ISS%calving(is:ie,js:je)*G%areaT(is:ie,js:je),unscale=G%US%RZL2_to_kg)
     endif
 
     do j=js,je ; do i=is,ie
@@ -1024,13 +1108,56 @@ subroutine shelf_calc_flux(sfc_state_in, fluxes_in, Time, time_step_in, CS)
         call MOM_mesg("MOM6-IS: "//trim(mesg))
       endif
     endif
+  elseif (CS%active_shelf_dynamics) then
+    ! The ice sheet geometry is held between its updates.  The ocean is given this time step's fluxes
+    ! under the held geometry, and the melt and the surface mass flux are accumulated so that they
+    ! can be applied to the ice thickness at the next update.
+    ISS%dhdt_shelf(:,:) = 0.0
+    call accumulate_shelf_fluxes(CS, ISS, G, time_step, fluxes)
+    if (CS%balance_floating_smb) then
+      ! Remove the flux onto the ice that floats in the held geometry as it falls.  The update of
+      ! the geometry corrects this for any ice that has gone afloat or aground by then.
+      CS%floating_smb_rate = floating_shelf_smb(CS, ISS, G, US, fluxes)
+      CS%floating_smb_removed = CS%floating_smb_removed + CS%floating_smb_rate * time_step
+    endif
+
+    do j=js,je ; do i=is,ie
+      !Set haline_driving to zero for cells that may have had water_flux changed to 0.0 in accumulate_shelf_fluxes
+      if (ISS%water_flux(i,j)==0.0) haline_driving(i,j) = 0.
+    enddo ; enddo
+
+    if (CS%calving_from_one_step) then
+      ! The calving flux that this run started with has delivered the ice that it stands for, and
+      ! the ice sheet loses no more ice to calving until its geometry is updated.
+      ISS%calving(:,:) = 0.0 ; ISS%calving_hflx(:,:) = 0.0
+    endif
+
+    call IS_dynamics_post_data(time_step, Time, CS%dCS, ISS, G)
+    call IS_dynamics_post_held_data(time_step, Time, CS%dCS, G)
+
+    ! The surface mass flux from the land model is added here, and what is applied to the ice sheet
+    ! is taken off at the next update of the geometry.
+    if (CS%calculate_mass_hole) ISS%mass_hole = ISS%mass_hole + fluxes%IS_adot_int_land * time_step
   else
     ! Without active ice shelf dynamics, the ice sheet mass is constant, and ISS%mass_hole represents
     ! the integrated adot over ice sheet area (from the land model)
     if (CS%calculate_mass_hole) ISS%mass_hole = ISS%mass_hole + fluxes%IS_adot_int_land * time_step
   endif
 
-  ISS%calving_stock = reproducing_sum(time_step*ISS%calving(is:ie,js:je)*G%areaT(is:ie,js:je),unscale=G%US%RZL2_to_kg)
+  ! calving_time is the time for which the calving flux gives the mass that the ice sheet lost to
+  ! calving in this call, and stock_time is the time for which the calving flux will still be
+  ! applied to deliver mass that the ice sheet has already lost.  With a coupling interval the ice
+  ! sheet loses a whole interval of calving at an update, and this is delivered at a steady rate
+  ! until the next one.
+  calving_time = time_step ; stock_time = time_step
+  if (CS%coupling_interval > 0.0) then
+    calving_time = 0.0 ; if (update_geom) calving_time = time_adv
+    stock_time = CS%coupling_interval - CS%elapsed_coupling_time
+  endif
+
+  CS%calving_from_one_step = .false.
+
+  ISS%calving_stock = reproducing_sum(stock_time*ISS%calving(is:ie,js:je)*G%areaT(is:ie,js:je),unscale=G%US%RZL2_to_kg)
 
   if (CS%shelf_mass_is_dynamic) &
     call write_ice_shelf_energy(CS%dCS, G, US, ISS%mass_shelf, ISS%area_shelf_h, Time, &
@@ -1047,7 +1174,7 @@ subroutine shelf_calc_flux(sfc_state_in, fluxes_in, Time, time_step_in, CS)
       ISS%mass_hole + ISS%calving_stock
     mass_anom = reproducing_sum( ( (ISS%mass_shelf(is:ie,js:je) - dh_bdott(is:ie,js:je) * CS%density_ice - &
       mass_start(is:ie,js:je) ) * ISS%area_shelf_h(is:ie,js:je) + &
-      time_step*ISS%calving(is:ie,js:je)*G%areaT(is:ie,js:je) ) , unscale=US%RZL2_to_kg) + &
+      calving_time*ISS%calving(is:ie,js:je)*G%areaT(is:ie,js:je) ) , unscale=US%RZL2_to_kg) + &
       ISS%mass_hole - mass_hole_start - fluxes%IS_adot_int_land * time_step
     write(mesg,*) 'Total:',mass_stock*US%RZL2_to_kg,&
       'Anom [(end_mass+flux_out)-(start_mass+flux_in)]:',mass_anom*US%RZL2_to_kg
@@ -1056,7 +1183,7 @@ subroutine shelf_calc_flux(sfc_state_in, fluxes_in, Time, time_step_in, CS)
     write(mesg,*) 'Error [anom/(end_mass+flux_out)]:',mass_anom/&
       (reproducing_sum((ISS%mass_shelf(is:ie,js:je) - dh_bdott(is:ie,js:je) * CS%density_ice) * &
       ISS%area_shelf_h(is:ie,js:je) + &
-      time_step * ISS%calving(is:ie,js:je) * G%areaT(is:ie,js:je), unscale=US%RZL2_to_kg) + ISS%mass_hole)
+      calving_time * ISS%calving(is:ie,js:je) * G%areaT(is:ie,js:je), unscale=US%RZL2_to_kg) + ISS%mass_hole)
     call MOM_mesg("MOM6-IS Mass: "//trim(mesg))
   endif
 
@@ -1310,6 +1437,160 @@ subroutine change_thickness_using_melt(CS, ISS, G, US, time_step, fluxes)
   call pass_var(ISS%mass_shelf, G%domain)
 
 end subroutine change_thickness_using_melt
+
+!> Accumulate the basal melt and the surface mass flux of a time step in which the ice sheet geometry
+!! is held, so that they can be applied to the ice thickness at the next update of the geometry.
+!!
+!! This acts on the cells that change_thickness_using_melt acts on, and it replaces the surface
+!! fluxes into the ocean there in the same way.  The melt that has been passed to the ocean since the
+!! last update is never allowed to exceed the mass of the ice in the held geometry: once the two are
+!! equal the fluxes between the ice and the ocean are scaled back or set to zero, as
+!! change_thickness_using_melt does for the melt of a single time step.
+subroutine accumulate_shelf_fluxes(CS, ISS, G, time_step, fluxes)
+  type(ice_shelf_CS),    intent(inout) :: CS  !< The ice shelf control structure
+  type(ice_shelf_state), intent(inout) :: ISS !< A structure with elements that describe
+                                              !! the ice-shelf state
+  type(ocean_grid_type), intent(in)    :: G   !< The grid structure used by the ice shelf.
+  real,                  intent(in)    :: time_step !< The time step for this update [T ~> s].
+  type(forcing),         intent(inout) :: fluxes !< structure containing pointers to any possible
+                                              !! thermodynamic or mass-flux forcing fields.
+  ! Local variables
+  real :: mass_avail ! The mass per unit area of the ice in the held geometry [R Z ~> kg m-2]
+  real :: melt_step  ! The mass per unit area that this time step's water flux takes from
+                     ! the ice [R Z ~> kg m-2]
+  real :: scale      ! The fraction of this time step's fluxes that the remaining ice can supply [nondim]
+  integer :: i, j
+
+  do j=G%jsc,G%jec ; do i=G%isc,G%iec
+    if ((ISS%hmask(i,j) == 1) .or. (ISS%hmask(i,j) == 2 .and. ISS%h_shelf(i,j) > 0)) then
+      ! first, zero out fluxes applied during previous time step
+      if (associated(fluxes%lprec)) fluxes%lprec(i,j) = 0.0
+      if (associated(fluxes%sens)) fluxes%sens(i,j) = 0.0
+      if (associated(fluxes%frac_shelf_h)) fluxes%frac_shelf_h(i,j) = 0.0
+      if (associated(fluxes%salt_flux)) fluxes%salt_flux(i,j) = 0.0
+
+      mass_avail = ISS%h_shelf(i,j) * CS%density_ice
+      melt_step = ISS%water_flux(i,j) * time_step
+      if (CS%melt_accum(i,j) + melt_step < mass_avail) then
+        CS%melt_accum(i,j) = CS%melt_accum(i,j) + melt_step
+      elseif (CS%fully_melt_IS_cells) then
+        ! The ice in this cell is about to be used up, so pass on only what is left of it.
+        scale = 0.0
+        if (melt_step > 0.0) scale = max(mass_avail - CS%melt_accum(i,j), 0.0) / melt_step
+        ISS%water_flux(i,j) = ISS%water_flux(i,j) * scale
+        ISS%tflux_ocn(i,j) = ISS%tflux_ocn(i,j) * scale
+        if (CS%threeeq .and. ISS%tflux_ocn(i,j) < 0.0 .and. (.not. CS%insulator)) &
+          ISS%tflux_shelf(i,j) = ISS%tflux_ocn(i,j) + CS%Lat_fusion*ISS%water_flux(i,j)
+        fluxes%iceshelf_melt(i,j) = ISS%water_flux(i,j) * CS%flux_factor
+        CS%melt_accum(i,j) = mass_avail
+      else
+        ! Cells are not allowed to melt away, so there are no fluxes and nothing is accumulated.
+        ISS%water_flux(i,j) = 0.0
+        ISS%tflux_ocn(i,j) = 0.0
+        ISS%tflux_shelf(i,j) = 0.0
+        fluxes%iceshelf_melt(i,j) = 0.0
+      endif
+
+      CS%sfc_accum(i,j) = CS%sfc_accum(i,j) + fluxes%shelf_sfc_mass_flux(i,j) * time_step
+    endif
+  enddo ; enddo
+
+end subroutine accumulate_shelf_fluxes
+
+!> Apply to the ice thickness the basal melt and the surface mass flux that were accumulated while the
+!! ice sheet geometry was held, and reset the accumulated amounts to zero.
+!!
+!! The melt is applied first.  It has already been passed to the ocean, so a cell whose melt equals
+!! the mass of its ice is removed.  The surface mass flux is applied next, following
+!! change_thickness_using_precip.  Between the two, the surface mass flux that is about to be applied
+!! to floating ice is integrated, with the same definition of floating ice as floating_shelf_smb.
+subroutine apply_accumulated_thickness_change(CS, ISS, G, US, fluxes, dh_basal, dh_sfc, smb_floating)
+  type(ice_shelf_CS),    intent(inout) :: CS  !< The ice shelf control structure
+  type(ice_shelf_state), intent(inout) :: ISS !< A structure with elements that describe
+                                              !! the ice-shelf state
+  type(ocean_grid_type), intent(in)    :: G   !< The grid structure used by the ice shelf.
+  type(unit_scale_type), intent(in)    :: US  !< A dimensional unit scaling type
+  type(forcing),         intent(inout) :: fluxes !< structure containing pointers to any possible
+                                              !! thermodynamic or mass-flux forcing fields.
+  real, dimension(SZI_(G),SZJ_(G)), intent(out) :: dh_basal !< The change in ice thickness due to the
+                                              !! accumulated basal melt [Z ~> m]
+  real, dimension(SZI_(G),SZJ_(G)), intent(out) :: dh_sfc !< The change in ice thickness due to the
+                                              !! accumulated surface mass flux [Z ~> m]
+  real,                  intent(out)   :: smb_floating !< The accumulated surface mass flux that is
+                                              !! applied to floating ice over the ocean [R Z L2 ~> kg]
+  ! Local variables
+  real, dimension(SZDI_(G),SZDJ_(G)) :: float_area !< The area of floating ice over the ocean that
+                              !! receives the surface mass flux [L2 ~> m2]
+  real :: I_rho_ice ! Ice specific volume [R-1 ~> m3 kg-1]
+  real :: h_prev    ! The ice thickness before a change is applied [Z ~> m]
+  integer :: i, j
+
+  I_rho_ice = 1.0 / CS%density_ice
+
+  dh_basal(:,:) = 0.0 ; dh_sfc(:,:) = 0.0
+
+  do j=G%jsc,G%jec ; do i=G%isc,G%iec
+    if ((ISS%hmask(i,j) == 1) .or. (ISS%hmask(i,j) == 2 .and. ISS%h_shelf(i,j) > 0)) then
+      h_prev = ISS%h_shelf(i,j)
+      if (CS%melt_accum(i,j) < ISS%h_shelf(i,j) * CS%density_ice) then
+        ISS%h_shelf(i,j) = ISS%h_shelf(i,j) - CS%melt_accum(i,j) * I_rho_ice
+      elseif (CS%fully_melt_IS_cells) then
+        ! All of the ice in this cell has been passed to the ocean as melt water, so remove the cell
+        ! and the fluxes of this time step, for which there is no ice left.
+        ISS%h_shelf(i,j) = 0.0
+        ISS%hmask(i,j) = 0.0
+        ISS%area_shelf_h(i,j) = 0.0
+        ISS%water_flux(i,j) = 0.0
+        ISS%tflux_ocn(i,j) = 0.0
+        ISS%tflux_shelf(i,j) = 0.0
+        fluxes%iceshelf_melt(i,j) = 0.0
+      endif
+      dh_basal(i,j) = ISS%h_shelf(i,j) - h_prev
+      ISS%mass_shelf(i,j) = ISS%h_shelf(i,j) * CS%density_ice
+    endif
+  enddo ; enddo
+
+  smb_floating = 0.0
+  if (CS%balance_floating_smb) then
+    ! The ice shelf's own grid is unmasked, so the ocean's land mask comes from the ocean grid.
+    float_area(:,:) = 0.0
+    do j=G%jsc,G%jec ; do i=G%isc,G%iec
+      if (((ISS%hmask(i,j) == 1) .or. ((ISS%hmask(i,j) == 2) .and. (ISS%h_shelf(i,j) > 0.0))) .and. &
+          (ISS%mass_shelf(i,j) < CS%Rho_ocn * max(G%bathyT(i,j) + G%Z_ref, 0.0))) &
+        float_area(i,j) = CS%ocn_grid%mask2dT(i,j) * min(ISS%area_shelf_h(i,j), G%areaT(i,j))
+    enddo ; enddo
+    smb_floating = global_area_integral(CS%sfc_accum, G, tmp_scale=US%RZ_to_kg_m2, area=float_area)
+  endif
+
+  do j=G%jsc,G%jec ; do i=G%isc,G%iec
+    if ((ISS%hmask(i,j) == 1) .or. (ISS%hmask(i,j) == 2 .and. ISS%h_shelf(i,j) > 0)) then
+      h_prev = ISS%h_shelf(i,j)
+      if (-CS%sfc_accum(i,j) * I_rho_ice < ISS%h_shelf(i,j)) then
+        ISS%h_shelf(i,j) = ISS%h_shelf(i,j) + CS%sfc_accum(i,j) * I_rho_ice
+      elseif (CS%fully_melt_IS_cells) then
+        ! The ice ablates entirely.  Remove the cell and send the excess ablation to the hole.
+        ISS%mass_hole = ISS%mass_hole + ISS%area_shelf_h(i,j) * &
+                        (CS%sfc_accum(i,j) + ISS%h_shelf(i,j) * CS%density_ice)
+        ISS%h_shelf(i,j) = 0.0
+        ISS%hmask(i,j) = 0.0
+        ISS%area_shelf_h(i,j) = 0.0
+      else
+        ! Send the ablation to the hole and do not adjust the thickness.
+        ISS%mass_hole = ISS%mass_hole + CS%sfc_accum(i,j) * ISS%area_shelf_h(i,j)
+      endif
+      dh_sfc(i,j) = ISS%h_shelf(i,j) - h_prev
+      ISS%mass_shelf(i,j) = ISS%h_shelf(i,j) * CS%density_ice
+    endif
+  enddo ; enddo
+
+  CS%melt_accum(:,:) = 0.0 ; CS%sfc_accum(:,:) = 0.0
+
+  call pass_var(ISS%area_shelf_h, G%domain, complete=.false.)
+  call pass_var(ISS%h_shelf, G%domain, complete=.false.)
+  call pass_var(ISS%hmask, G%domain, complete=.false.)
+  call pass_var(ISS%mass_shelf, G%domain)
+
+end subroutine apply_accumulated_thickness_change
 
 !> This subroutine adds the mechanical forcing fields and perhaps shelf areas, based on
 !! the ice state in ice_shelf_CS.
@@ -2116,6 +2397,29 @@ subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init,
                  default=.false., do_not_log=CS%GL_regularize)
     if (CS%GL_regularize) CS%GL_couple = .false.
     if (CS%solo_ice_sheet) CS%GL_couple = .false.
+    call get_param(param_file, mdl, "ICE_SHELF_COUPLING_INTERVAL", CS%coupling_interval, &
+                 "The interval between the updates of the ice sheet geometry that the ocean sees, "//&
+                 "which must be a whole multiple of the coupling time step, or 0 to update the "//&
+                 "geometry at every coupling time step.  Between updates the ice thickness, area "//&
+                 "and mass are held, while the melt that is passed to the ocean and the surface "//&
+                 "mass flux are accumulated in restart fields.  At an update these are applied to "//&
+                 "the ice thickness, and the ice dynamics are advanced over the whole interval in "//&
+                 "sub-steps that are set by ICE_SHELF_CFL_FACTOR and are no shorter than the "//&
+                 "coupling time step.  The calving flux found at an update is delivered at a steady "//&
+                 "rate until the next one, so there is no calving flux between the first time step "//&
+                 "of a run that starts from a restart file without the accumulated fluxes and the "//&
+                 "first update.  Because the accumulated fluxes are only read from a "//&
+                 "restart file when this is positive, change it to 0 only at a restart that was "//&
+                 "written at the end of an interval.  This is only used when the ice shelf dynamics "//&
+                 "are active and coupled to an ocean.", units="s", default=0.0, scale=US%s_to_T, &
+                 do_not_log=(CS%solo_ice_sheet .or. .not.CS%active_shelf_dynamics))
+    if (CS%solo_ice_sheet .or. .not.CS%active_shelf_dynamics) CS%coupling_interval = 0.0
+    if (CS%coupling_interval < 0.0) call MOM_error(FATAL, &
+                 "MOM_ice_shelf.F90, initialize_ice_shelf: ICE_SHELF_COUPLING_INTERVAL must not be negative.")
+    if ((CS%coupling_interval > 0.0) .and. CS%GL_couple) call MOM_error(FATAL, &
+                 "MOM_ice_shelf.F90, initialize_ice_shelf: A positive ICE_SHELF_COUPLING_INTERVAL "//&
+                 "cannot be used with GROUNDING_LINE_COUPLE, which averages the ocean column "//&
+                 "thickness over the ice dynamics steps in sums that are not saved in restart files.")
   endif
 
   call get_param(param_file, mdl, "SHELF_THERMO", CS%isthermo, &
@@ -2143,6 +2447,10 @@ subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init,
                  "ISOMIP+ experiments (Ocean3 and Ocean4). "//&
                  "IMPORTANT: it is not currently possible to do "//&
                  "prefect restarts using this flag.", default=.false.)
+  if (CS%constant_sea_level .and. (CS%coupling_interval > 0.0)) call MOM_error(WARNING, &
+                 "MOM_ice_shelf.F90, initialize_ice_shelf: With a positive ICE_SHELF_COUPLING_INTERVAL, "//&
+                 "CONST_SEA_LEVEL balances the change in the ice draft over a whole interval in the "//&
+                 "single coupling time step in which the ice sheet geometry is updated.")
   call get_param(param_file, mdl, "CONST_SEA_LEVEL_MISOMIP", CS%constant_sea_level_misomip, &
                  "If true, constant_sea_level fluxes are applied only over "//&
                  "the surface sponge cells from the ISOMIP/MISOMIP configuration", default=.false.)
@@ -2194,6 +2502,11 @@ subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init,
   if (CS%balance_shelf_sea_level .and. CS%rotate_index) call MOM_error(FATAL, &
                  "MOM_ice_shelf.F90, initialize_ice_shelf: BALANCE_SHELF_SEA_LEVEL_IN_OPEN_OCEAN does "//&
                  "not support index rotation, because it reads the unrotated ocean grid's land mask.")
+  if (CS%balance_shelf_sea_level .and. (CS%coupling_interval > 0.0)) call MOM_error(FATAL, &
+                 "MOM_ice_shelf.F90, initialize_ice_shelf: BALANCE_SHELF_SEA_LEVEL_IN_OPEN_OCEAN cannot "//&
+                 "be used with a positive ICE_SHELF_COUPLING_INTERVAL, because the change over a whole "//&
+                 "interval in the mass of sea water that the ice sheet displaces would be removed from "//&
+                 "the open ocean in a single coupling time step.")
   call get_param(param_file, mdl, "MIN_OCEAN_FLOAT_THICK", dz_ocean_min_float, &
                  "The minimum ocean thickness above which the ice shelf is considered to be "//&
                  "floating when CONST_SEA_LEVEL = True.", &
@@ -2511,6 +2824,24 @@ subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init,
     call register_restart_field(ISS%calving_hflx, "shelf_calving_hflx", .true., CS%restart_CSp, &
                                 "Calving heat flux from ice shelf into icebergs", "W m-2", conversion=US%QRZ_T_to_W_m2)
   endif
+  if (CS%coupling_interval > 0.0) then
+    ! These describe the part of a coupling interval that has gone by.  A restart file without them
+    ! starts a new interval.
+    allocate(CS%melt_accum(isd:ied,jsd:jed), source=0.0)
+    allocate(CS%sfc_accum(isd:ied,jsd:jed), source=0.0)
+    call register_restart_field(CS%melt_accum, "shelf_melt_accum", .false., CS%restart_CSp, &
+                                "Basal melt passed to the ocean but not yet taken from the ice thickness", &
+                                "kg m-2", conversion=US%RZ_to_kg_m2)
+    call register_restart_field(CS%sfc_accum, "shelf_sfc_accum", .false., CS%restart_CSp, &
+                                "Surface mass flux not yet applied to the ice thickness", &
+                                "kg m-2", conversion=US%RZ_to_kg_m2)
+    call register_restart_field(CS%elapsed_coupling_time, "shelf_coupling_elapsed", .false., CS%restart_CSp, &
+                                "Time since the ice sheet geometry seen by the ocean was last updated", &
+                                "s", conversion=US%T_to_s)
+    call register_restart_field(CS%floating_smb_removed, "shelf_floating_smb_removed", .false., CS%restart_CSp, &
+                                "Surface mass flux onto floating ice removed from the open ocean but not yet "//&
+                                "applied to the ice thickness", "kg", conversion=US%RZL2_to_kg)
+  endif
 
   if (PRESENT(sfc_state_in)) then
     if (allocated(sfc_state%taux_shelf) .and. allocated(sfc_state%tauy_shelf)) then
@@ -2584,6 +2915,11 @@ subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init,
       enddo ; enddo
     endif
 
+    ! Without the time since the last update, the calving flux in the restart file was set by a run
+    ! that updated the ice sheet geometry at every coupling time step.
+    if (CS%coupling_interval > 0.0) &
+      CS%calving_from_one_step = .not.query_initialized("shelf_coupling_elapsed", CS%restart_CSp)
+
   endif ! .not. new_sim
 
 !  do j=G%jsc,G%jec ; do i=G%isc,G%iec
@@ -2626,6 +2962,11 @@ subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init,
   if (CS%shelf_mass_is_dynamic) &
     call initialize_ice_shelf_dyn(param_file, Time, ISS, CS%dCS, G, US, CS%diag, new_sim, CS%Cp_ice, &
     Time_init, directory, solo_ice_sheet_in)
+
+  ! With a coupling interval the first ice velocity solve of a run can be a long time away.  Until
+  ! then the diagnostics would report fields that only a velocity solve sets, so set them here for
+  ! the ice sheet that the run starts with, which is the one that is held until that solve.
+  if (CS%coupling_interval > 0.0) call set_ice_shelf_dyn_diagnostic_fields(CS%dCS, ISS, G, US)
 
   call fix_restart_unit_scaling(US, unscaled=.true.)
 
@@ -3185,6 +3526,10 @@ function get_ice_shelf_mass_stock(CS, G, US, on_PE_only)
   get_ice_shelf_mass_stock = &
     integrate_over_ice_sheet_area(G, ISS, ISS%mass_shelf, unscale=US%RZ_to_kg_m2, on_PE_only=this_pe_only)
 
+  ! The melt that has been passed to the ocean but not yet taken from the ice thickness is in the ocean.
+  if (allocated(CS%melt_accum)) get_ice_shelf_mass_stock = get_ice_shelf_mass_stock - &
+    integrate_over_ice_sheet_area(G, ISS, CS%melt_accum, unscale=US%RZ_to_kg_m2, on_PE_only=this_pe_only)
+
   if (this_pe_only) then
     !mass_hole will only be added to the ocean root pe
     if (PE_here()==CS%root_pe) &
@@ -3258,6 +3603,8 @@ subroutine ice_shelf_end(CS)
 
   call ice_shelf_state_end(CS%ISS)
   if (allocated(CS%basal_melt_rate)) deallocate(CS%basal_melt_rate)
+  if (allocated(CS%melt_accum)) deallocate(CS%melt_accum)
+  if (allocated(CS%sfc_accum)) deallocate(CS%sfc_accum)
 
   if (CS%active_shelf_dynamics) call ice_shelf_dyn_end(CS%dCS)
 
